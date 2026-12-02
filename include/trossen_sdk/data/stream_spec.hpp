@@ -6,6 +6,9 @@
 #ifndef TROSSEN_SDK__DATA__STREAM_SPEC_HPP_
 #define TROSSEN_SDK__DATA__STREAM_SPEC_HPP_
 
+#include <string>
+#include <vector>
+
 #include "nlohmann/json.hpp"
 
 namespace trossen::data {
@@ -78,6 +81,81 @@ void to_json(nlohmann::json& j, PixelFormat format);
  */
 void from_json(const nlohmann::json& j, PixelFormat& format);
 
+/**
+ * @brief The fields every stream declares, whatever its kind; a base of each stream kind only.
+ */
+struct StreamCommon {
+  /// @brief The stream's name within its producer, such as "position".
+  std::string id;
+
+  /// @brief The rate the producer emits it at, in hertz.
+  double rate_hz;
+
+  /// @brief Where its values go in a converted dataset.
+  StreamRole role;
+
+protected:
+  /**
+   * @brief Set the shared fields of a stream kind.
+   *
+   * @param id The stream's name within its producer, such as "position".
+   * @param rate_hz The rate the producer emits it at, in hertz.
+   * @param role Where its values go in a converted dataset.
+   * @throws std::invalid_argument If @p id is empty or contains '/', or @p rate_hz is not positive.
+   */
+  StreamCommon(std::string id, double rate_hz, StreamRole role);
+};
+
+/**
+ * @brief A stream of fixed-length float vectors, such as arm joint positions.
+ */
+struct VectorStreamSpec : StreamCommon {
+  /**
+   * @brief Declare a vector stream.
+   *
+   * @param id The stream's name within its producer, such as "position".
+   * @param rate_hz The rate the producer emits it at, in hertz.
+   * @param role Where its values go in a converted dataset.
+   * @param names One name per vector element, in element order, such as "joint_0.pos"; the
+   * dataset column names of an action or observation stream.
+   * @throws std::invalid_argument If @p id or @p rate_hz is invalid (see StreamCommon), or
+   * @p names is empty, holds an empty name or repeats a name.
+   */
+  VectorStreamSpec(std::string id, double rate_hz, StreamRole role,
+                   std::vector<std::string> names);
+
+  /// @brief One name per vector element, in element order.
+  std::vector<std::string> names;
+};
+
 }  // namespace trossen::data
+
+namespace nlohmann {
+
+/**
+ * @brief JSON form of a vector stream: "id", "rate_hz", "role" and "names".
+ */
+template <>
+struct adl_serializer<trossen::data::VectorStreamSpec> {
+  /**
+   * @brief Read a vector stream through its validating constructor.
+   *
+   * @param j A JSON object with the keys "id", "rate_hz", "role" and "names".
+   * @return The vector stream.
+   * @throws std::invalid_argument If a value is invalid (see VectorStreamSpec).
+   * @throws nlohmann::json::exception If a key is missing or has the wrong JSON type.
+   */
+  static trossen::data::VectorStreamSpec from_json(const json& j);
+
+  /**
+   * @brief Write a vector stream.
+   *
+   * @param j The JSON value to write.
+   * @param spec The vector stream.
+   */
+  static void to_json(json& j, const trossen::data::VectorStreamSpec& spec);
+};
+
+}  // namespace nlohmann
 
 #endif  // TROSSEN_SDK__DATA__STREAM_SPEC_HPP_
