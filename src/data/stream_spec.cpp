@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "trossen_sdk/utils/enum_names.hpp"
@@ -32,6 +33,11 @@ constexpr std::array<EnumName<StreamRole>, 4> kStreamRoleNames{{
   {StreamRole::kActionAndObservation, "action_and_observation"},
   {StreamRole::kRecordOnly, "record_only"},
 }};
+
+/// @brief The "kind" name of each StreamSpec alternative, in alternative order.
+constexpr std::array<std::string_view, 2> kStreamKindNames{"vector", "image"};
+static_assert(kStreamKindNames.size() == std::variant_size_v<StreamSpec>,
+              "name every StreamSpec alternative in kStreamKindNames");
 
 /// @brief Each PixelFormat and its name in config and recording metadata.
 constexpr std::array<EnumName<PixelFormat>, 3> kPixelFormatNames{{
@@ -179,6 +185,28 @@ void adl_serializer<trossen::data::ImageStreamSpec>::to_json(
   if (spec.depth_scale_m) {
     j["depth_scale_m"] = *spec.depth_scale_m;
   }
+}
+
+trossen::data::StreamSpec adl_serializer<trossen::data::StreamSpec>::from_json(const json& j) {
+  const auto kind = j.at("kind").get<std::string>();
+  if (kind == trossen::data::kStreamKindNames[0]) {
+    return j.get<trossen::data::VectorStreamSpec>();
+  }
+  if (kind == trossen::data::kStreamKindNames[1]) {
+    return j.get<trossen::data::ImageStreamSpec>();
+  }
+  std::string valid;
+  for (const auto& name : trossen::data::kStreamKindNames) {
+    if (!valid.empty()) valid += ", ";
+    valid += name;
+  }
+  throw std::invalid_argument("unknown stream kind '" + kind + "'; use one of: " + valid);
+}
+
+void adl_serializer<trossen::data::StreamSpec>::to_json(json& j,
+                                                        const trossen::data::StreamSpec& spec) {
+  std::visit([&j](const auto& kind_spec) { j = kind_spec; }, spec);
+  j["kind"] = trossen::data::kStreamKindNames[spec.index()];
 }
 
 }  // namespace nlohmann

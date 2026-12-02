@@ -365,3 +365,46 @@ TEST(StreamSpec, VisitReadsCommonFields) {
   EXPECT_EQ(std::visit(id, specs[1]), "color");
   EXPECT_EQ(std::visit(rate_hz, specs[1]), 15.0);
 }
+
+// Specs are equal only when every field is, including the shared ones.
+TEST(StreamSpec, EqualityComparesEveryField) {
+  const VectorStreamSpec position{"position", 30.0, StreamRole::kAction, {"joint_0.pos"}};
+  EXPECT_EQ(position, (VectorStreamSpec{"position", 30.0, StreamRole::kAction, {"joint_0.pos"}}));
+  EXPECT_NE(position, (VectorStreamSpec{"position", 15.0, StreamRole::kAction, {"joint_0.pos"}}));
+  EXPECT_NE(position, (VectorStreamSpec{"position", 30.0, StreamRole::kAction, {"joint_1.pos"}}));
+  const ImageStreamSpec depth{"depth", 30.0, StreamRole::kObservation, "camera_main_depth",
+                              640,     480,  PixelFormat::kDepth16,    0.001F};
+  EXPECT_NE(depth, (ImageStreamSpec{"depth", 30.0, StreamRole::kObservation, "camera_main_depth",
+                                    640, 480, PixelFormat::kDepth16, 0.002F}));
+}
+
+// A stream of either kind writes its "kind" beside its own keys and reads back equal.
+TEST(StreamSpecJson, KindRoundTrip) {
+  const std::pair<StreamSpec, std::string> cases[] = {
+    {VectorStreamSpec{"position", 30.0, StreamRole::kAction, {"joint_0.pos"}}, "vector"},
+    {ImageStreamSpec{"color", 30.0, StreamRole::kObservation, "camera_main", 640, 480,
+                     PixelFormat::kBgr8},
+     "image"},
+  };
+  for (const auto& [spec, kind] : cases) {
+    const nlohmann::json j = spec;
+    EXPECT_EQ(j.at("kind"), kind);
+    EXPECT_EQ(j.at("id"), std::visit([](const StreamCommon& c) { return c.id; }, spec));
+    EXPECT_EQ(j.get<StreamSpec>(), spec) << kind;
+  }
+}
+
+// An unknown stream kind is refused, naming it and the valid kinds.
+TEST(StreamSpecJson, UnknownKindThrows) {
+  nlohmann::json j = VectorStreamSpec{"position", 30.0, StreamRole::kAction, {"joint_0.pos"}};
+  j["kind"] = "audio";
+  try {
+    j.get<StreamSpec>();
+    ADD_FAILURE() << "kind 'audio' was accepted";
+  } catch (const std::invalid_argument& e) {
+    const std::string what = e.what();
+    EXPECT_NE(what.find("unknown stream kind 'audio'; use one of: vector, image"),
+              std::string::npos)
+      << what;
+  }
+}

@@ -96,6 +96,14 @@ struct StreamCommon {
   /// @brief Where its values go in a converted dataset.
   StreamRole role;
 
+  /**
+   * @brief Compare every field.
+   *
+   * @param other The stream to compare with.
+   * @return True if every field is equal.
+   */
+  bool operator==(const StreamCommon& other) const = default;
+
 protected:
   /**
    * @brief Set the shared fields of a stream kind.
@@ -128,6 +136,14 @@ struct VectorStreamSpec : StreamCommon {
 
   /// @brief One name per vector element, in element order.
   std::vector<std::string> names;
+
+  /**
+   * @brief Compare every field, including the shared ones.
+   *
+   * @param other The stream to compare with.
+   * @return True if every field is equal.
+   */
+  bool operator==(const VectorStreamSpec& other) const = default;
 };
 
 /**
@@ -168,6 +184,14 @@ struct ImageStreamSpec : StreamCommon {
 
   /// @brief Meters per depth unit; set for PixelFormat::kDepth16 only.
   std::optional<float> depth_scale_m;
+
+  /**
+   * @brief Compare every field, including the shared ones.
+   *
+   * @param other The stream to compare with.
+   * @return True if every field is equal.
+   */
+  bool operator==(const ImageStreamSpec& other) const = default;
 };
 
 /**
@@ -229,6 +253,31 @@ struct adl_serializer<trossen::data::ImageStreamSpec> {
    * @param spec The image stream.
    */
   static void to_json(json& j, const trossen::data::ImageStreamSpec& spec);
+};
+
+/**
+ * @brief JSON form of a stream of either kind: "kind" ("vector" or "image") and the keys of
+ * that kind.
+ */
+template <>
+struct adl_serializer<trossen::data::StreamSpec> {
+  /**
+   * @brief Read a stream of the kind named by "kind".
+   *
+   * @param j A JSON object with "kind" and the keys of that kind.
+   * @return The stream.
+   * @throws std::invalid_argument If "kind" is not "vector" or "image", or a value is invalid.
+   * @throws nlohmann::json::exception If a key is missing or has the wrong JSON type.
+   */
+  static trossen::data::StreamSpec from_json(const json& j);
+
+  /**
+   * @brief Write a stream with its "kind".
+   *
+   * @param j The JSON value to write.
+   * @param spec The stream.
+   */
+  static void to_json(json& j, const trossen::data::StreamSpec& spec);
 };
 
 }  // namespace nlohmann
