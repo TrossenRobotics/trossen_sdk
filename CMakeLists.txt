@@ -44,6 +44,7 @@ add_library(trossen_sdk SHARED
   src/configuration/loaders/json_loader.cpp
   src/configuration/cli_parser.cpp
   src/configuration/sdk_config.cpp
+  src/data/stream_handle.cpp
   src/data/stream_spec.cpp
   src/hw/hardware_registry.cpp
   src/hw/active_hardware_registry.cpp

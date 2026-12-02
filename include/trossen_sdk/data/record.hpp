@@ -39,6 +39,14 @@ struct RecordBase {
 };
 
 /**
+ * @brief One sample of a vector stream, such as one arm's joint positions.
+ */
+struct VectorRecord : public RecordBase {
+  /// @brief One value per element, in the order of the stream's VectorStreamSpec::names.
+  std::vector<float> values;
+};
+
+/**
  * @brief Joint state sample (positions, velocities, efforts).
  */
 struct JointStateRecord : public RecordBase {

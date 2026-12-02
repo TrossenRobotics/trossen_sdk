@@ -56,6 +56,9 @@ target_link_libraries(test_shell_quote PRIVATE trossen_sdk GTest::gtest_main)
 add_executable(test_stream_spec test_stream_spec.cpp)
 target_link_libraries(test_stream_spec PRIVATE trossen_sdk GTest::gtest_main)
 
+add_executable(test_stream_handle test_stream_handle.cpp)
+target_link_libraries(test_stream_handle PRIVATE trossen_sdk GTest::gtest_main)
+
 add_executable(test_mcap_dataset_loader test_mcap_dataset_loader.cpp)
 target_link_libraries(test_mcap_dataset_loader PRIVATE trossen_sdk GTest::gtest_main)
 
@@ -218,6 +221,7 @@ gtest_discover_tests(test_lerobot_depth_utils)
 gtest_discover_tests(test_depth_quantization)
 gtest_discover_tests(test_shell_quote)
 gtest_discover_tests(test_stream_spec)
+gtest_discover_tests(test_stream_handle)
 gtest_discover_tests(test_mcap_dataset_loader)
 gtest_discover_tests(test_mcap_camera_extraction)
 if(TROSSEN_ENABLE_VIDEO_ENCODE)
