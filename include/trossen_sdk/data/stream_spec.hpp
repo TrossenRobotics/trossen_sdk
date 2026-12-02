@@ -6,7 +6,9 @@
 #ifndef TROSSEN_SDK__DATA__STREAM_SPEC_HPP_
 #define TROSSEN_SDK__DATA__STREAM_SPEC_HPP_
 
+#include <optional>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include "nlohmann/json.hpp"
@@ -128,6 +130,53 @@ struct VectorStreamSpec : StreamCommon {
   std::vector<std::string> names;
 };
 
+/**
+ * @brief A stream of fixed-size image frames, such as a camera's color or depth images.
+ */
+struct ImageStreamSpec : StreamCommon {
+  /**
+   * @brief Declare an image stream.
+   *
+   * @param id The stream's name within its producer, such as "color".
+   * @param rate_hz The rate the producer emits it at, in hertz.
+   * @param role Where its frames go in a converted dataset.
+   * @param name The image feature name in a converted dataset, such as "camera_main" for
+   * `observation.images.camera_main`.
+   * @param width Frame width, in pixels.
+   * @param height Frame height, in pixels.
+   * @param format The layout of each pixel.
+   * @param depth_scale_m Meters per depth unit; set for PixelFormat::kDepth16 only.
+   * @throws std::invalid_argument If @p id or @p rate_hz is invalid (see StreamCommon),
+   * @p name is empty or contains '/', @p width or @p height is not positive, or
+   * @p depth_scale_m is missing for a depth stream, set for any other, or not positive.
+   */
+  ImageStreamSpec(std::string id, double rate_hz, StreamRole role, std::string name, int width,
+                  int height, PixelFormat format,
+                  std::optional<float> depth_scale_m = std::nullopt);
+
+  /// @brief The image feature name in a converted dataset, such as "camera_main".
+  std::string name;
+
+  /// @brief Frame width, in pixels.
+  int width;
+
+  /// @brief Frame height, in pixels.
+  int height;
+
+  /// @brief The layout of each pixel.
+  PixelFormat format;
+
+  /// @brief Meters per depth unit; set for PixelFormat::kDepth16 only.
+  std::optional<float> depth_scale_m;
+};
+
+/**
+ * @brief One stream declaration of either kind.
+ *
+ * Read the shared fields of either kind with `std::visit`, binding `const StreamCommon&`.
+ */
+using StreamSpec = std::variant<VectorStreamSpec, ImageStreamSpec>;
+
 }  // namespace trossen::data
 
 namespace nlohmann {
@@ -154,6 +203,32 @@ struct adl_serializer<trossen::data::VectorStreamSpec> {
    * @param spec The vector stream.
    */
   static void to_json(json& j, const trossen::data::VectorStreamSpec& spec);
+};
+
+/**
+ * @brief JSON form of an image stream: "id", "rate_hz", "role", "name", "width", "height",
+ * "pixel_format", and "depth_scale_m" for a depth stream only.
+ */
+template <>
+struct adl_serializer<trossen::data::ImageStreamSpec> {
+  /**
+   * @brief Read an image stream through its validating constructor.
+   *
+   * @param j A JSON object with the keys "id", "rate_hz", "role", "name", "width", "height" and
+   * "pixel_format", plus "depth_scale_m" when "pixel_format" is "depth16".
+   * @return The image stream.
+   * @throws std::invalid_argument If a value is invalid (see ImageStreamSpec).
+   * @throws nlohmann::json::exception If a required key is missing or has the wrong JSON type.
+   */
+  static trossen::data::ImageStreamSpec from_json(const json& j);
+
+  /**
+   * @brief Write an image stream; "depth_scale_m" is written only when set.
+   *
+   * @param j The JSON value to write.
+   * @param spec The image stream.
+   */
+  static void to_json(json& j, const trossen::data::ImageStreamSpec& spec);
 };
 
 }  // namespace nlohmann

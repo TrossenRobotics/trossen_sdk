@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstddef>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -93,6 +94,47 @@ VectorStreamSpec::VectorStreamSpec(std::string id, double rate_hz, StreamRole ro
   }
 }
 
+ImageStreamSpec::ImageStreamSpec(std::string id, double rate_hz, StreamRole role, std::string name,
+                                 int width, int height, PixelFormat format,
+                                 std::optional<float> depth_scale_m)
+    : StreamCommon{std::move(id), rate_hz, role},
+      name{std::move(name)},
+      width{width},
+      height{height},
+      format{format},
+      depth_scale_m{depth_scale_m} {
+  if (this->name.empty()) {
+    throw std::invalid_argument("stream '" + this->id +
+                                "': name is empty; name the image feature, such as "
+                                "\"camera_main\"");
+  }
+  if (this->name.find('/') != std::string::npos) {
+    throw std::invalid_argument("stream '" + this->id + "': name '" + this->name +
+                                "' contains '/'; use a name without '/', such as \"camera_main\"");
+  }
+  if (this->width <= 0 || this->height <= 0) {
+    throw std::invalid_argument("stream '" + this->id + "': size " + std::to_string(this->width) +
+                                "x" + std::to_string(this->height) +
+                                " is not positive; set width and height above 0");
+  }
+  const bool is_depth = this->format == PixelFormat::kDepth16;
+  if (is_depth && !this->depth_scale_m) {
+    throw std::invalid_argument("stream '" + this->id +
+                                "': depth_scale_m is missing; set the camera's meters per depth "
+                                "unit, such as 0.001");
+  }
+  if (!is_depth && this->depth_scale_m) {
+    throw std::invalid_argument("stream '" + this->id +
+                                "': depth_scale_m is set on a non-depth stream; remove it or use "
+                                "pixel format depth16");
+  }
+  if (is_depth && *this->depth_scale_m <= 0.0F) {
+    throw std::invalid_argument("stream '" + this->id +
+                                "': depth_scale_m is not positive; set the camera's meters per "
+                                "depth unit above 0");
+  }
+}
+
 }  // namespace trossen::data
 
 namespace nlohmann {
@@ -107,6 +149,36 @@ trossen::data::VectorStreamSpec adl_serializer<trossen::data::VectorStreamSpec>:
 void adl_serializer<trossen::data::VectorStreamSpec>::to_json(
   json& j, const trossen::data::VectorStreamSpec& spec) {
   j = json{{"id", spec.id}, {"rate_hz", spec.rate_hz}, {"role", spec.role}, {"names", spec.names}};
+}
+
+trossen::data::ImageStreamSpec adl_serializer<trossen::data::ImageStreamSpec>::from_json(
+  const json& j) {
+  std::optional<float> depth_scale_m;
+  if (j.contains("depth_scale_m")) {
+    depth_scale_m = j.at("depth_scale_m").get<float>();
+  }
+  return trossen::data::ImageStreamSpec{j.at("id").get<std::string>(),
+                                        j.at("rate_hz").get<double>(),
+                                        j.at("role").get<trossen::data::StreamRole>(),
+                                        j.at("name").get<std::string>(),
+                                        j.at("width").get<int>(),
+                                        j.at("height").get<int>(),
+                                        j.at("pixel_format").get<trossen::data::PixelFormat>(),
+                                        depth_scale_m};
+}
+
+void adl_serializer<trossen::data::ImageStreamSpec>::to_json(
+  json& j, const trossen::data::ImageStreamSpec& spec) {
+  j = json{{"id", spec.id},
+           {"rate_hz", spec.rate_hz},
+           {"role", spec.role},
+           {"name", spec.name},
+           {"width", spec.width},
+           {"height", spec.height},
+           {"pixel_format", spec.format}};
+  if (spec.depth_scale_m) {
+    j["depth_scale_m"] = *spec.depth_scale_m;
+  }
 }
 
 }  // namespace nlohmann
