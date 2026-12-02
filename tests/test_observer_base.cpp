@@ -19,14 +19,14 @@
 #include "trossen_sdk/data/record.hpp"
 #include "trossen_sdk/observer/observer_base.hpp"
 
-using trossen::data::JointStateRecord;
 using trossen::data::RecordBase;
+using trossen::data::VectorRecord;
 using trossen::observer::ObserverBase;
 
 namespace {
 
-std::shared_ptr<JointStateRecord> make_joint_record(const std::string& id, uint64_t seq = 0) {
-  auto rec = std::make_shared<JointStateRecord>();
+std::shared_ptr<VectorRecord> make_vector_record(const std::string& id, uint64_t seq = 0) {
+  auto rec = std::make_shared<VectorRecord>();
   rec->id = id;
   rec->seq = seq;
   return rec;
@@ -170,7 +170,7 @@ TEST(ObserverBase, Start_Failure_LatchesStopped_NoWorkerThread) {
   // A subsequent start() must remain refused (stopped_ is latched).
   EXPECT_FALSE(obs.start());
   // Offering after a failed start must remain noexcept and not crash.
-  EXPECT_NO_THROW(obs.offer(make_joint_record("arm")));
+  EXPECT_NO_THROW(obs.offer(make_vector_record("arm")));
 }
 
 TEST(ObserverBase, Start_Exception_LatchesStopped) {
@@ -248,7 +248,7 @@ TEST(ObserverBase, FirstRecord_DispatchesPromptly_NoColdStartDelay) {
                        });
   ASSERT_TRUE(obs.start());
 
-  obs.offer(make_joint_record("arm", 1));
+  obs.offer(make_vector_record("arm", 1));
   // Wait noticeably less than one period (33 ms).
   std::this_thread::sleep_for(std::chrono::milliseconds(15));
   obs.stop();
@@ -274,7 +274,7 @@ TEST(ObserverBase, SparseStream_NoPeriodPenaltyAfterIdleGap) {
   std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
   const auto t_offer = std::chrono::steady_clock::now();
-  obs.offer(make_joint_record("arm", 1));
+  obs.offer(make_vector_record("arm", 1));
 
   // Poll for dispatch.
   for (int i = 0; i < 50 && calls.load() == 0; ++i) {
@@ -301,7 +301,7 @@ TEST(ObserverBase, StopFromHandlerThread_DoesNotSelfJoin) {
       obs_ptr->stop();
     });
     ASSERT_TRUE(obs.start());
-    obs.offer(make_joint_record("arm"));
+    obs.offer(make_vector_record("arm"));
     // Wait for the handler to run and stop() to flip the flags.
     for (int i = 0; i < 50 && obs.is_running(); ++i) {
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -329,7 +329,7 @@ TEST(ObserverBase, StopFromHandlerThread_OnStopCalledOnceByOwner) {
     obs_ptr->stop();
   });
   ASSERT_TRUE(obs.start());
-  obs.offer(make_joint_record("arm"));
+  obs.offer(make_vector_record("arm"));
   for (int i = 0; i < 50 && obs.is_running(); ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
@@ -355,7 +355,7 @@ TEST(ObserverBase, Destructor_StopsCleanly) {
       calls.fetch_add(1);
     });
     ASSERT_TRUE(obs.start());
-    obs.offer(make_joint_record("arm"));
+    obs.offer(make_vector_record("arm"));
     // Destructor runs here; should join the worker without hanging.
   }
   SUCCEED();  // primary assertion: no hang/deadlock
@@ -388,7 +388,7 @@ TEST(ObserverBase, Offer_UnsubscribedId_IsCountedButDropped) {
   ASSERT_TRUE(obs.start());
 
   for (int i = 0; i < 50; ++i) {
-    obs.offer(make_joint_record("cam"));  // no subscription
+    obs.offer(make_vector_record("cam"));  // no subscription
   }
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
@@ -403,7 +403,7 @@ TEST(ObserverBase, Offer_BeforeStart_IsSafe) {
   // offer() must remain noexcept even with no thread running yet.
   TestObserver obs;
   obs.add_subscription("arm", 100.0, [](const std::shared_ptr<RecordBase>&) {});
-  EXPECT_NO_THROW(obs.offer(make_joint_record("arm")));
+  EXPECT_NO_THROW(obs.offer(make_vector_record("arm")));
   EXPECT_EQ(obs.stats().offered, 1u);
 }
 
@@ -424,7 +424,7 @@ TEST(ObserverBase, LatestWins_HandlerSeesFreshestRecord) {
 
   // Pump 100 records back-to-back; the worker should only ever dispatch a handful.
   for (uint64_t i = 1; i <= 100; ++i) {
-    obs.offer(make_joint_record("arm", i));
+    obs.offer(make_vector_record("arm", i));
   }
 
   // Wait for at least one worker tick (>200 ms).
@@ -455,7 +455,7 @@ TEST(ObserverBase, Throttle_RateApproximatesConfig) {
   const auto t_end = t0 + std::chrono::milliseconds(500);
   uint64_t seq = 0;
   while (std::chrono::steady_clock::now() < t_end) {
-    obs.offer(make_joint_record("arm", ++seq));
+    obs.offer(make_vector_record("arm", ++seq));
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -480,7 +480,7 @@ TEST(ObserverBase, Handlers_RunOnWorkerThread_NotProducer) {
   });
   ASSERT_TRUE(obs.start());
 
-  obs.offer(make_joint_record("arm", 1));
+  obs.offer(make_vector_record("arm", 1));
   // Wait for at least one tick.
   for (int i = 0; i < 50 && !saw_call.load(); ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -509,7 +509,7 @@ TEST(ObserverBase, Handler_Exception_IsCaughtAndCounted) {
 
   // Feed slowly so each record gets dispatched before being overwritten.
   for (uint64_t i = 1; i <= 10; ++i) {
-    obs.offer(make_joint_record("arm", i));
+    obs.offer(make_vector_record("arm", i));
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -538,7 +538,7 @@ TEST(ObserverBase, SlowHandler_OnOneStream_DoesNotBlockOffer_ForAnother) {
   ASSERT_TRUE(obs.start());
 
   // Kick off a slow handler tick.
-  obs.offer(make_joint_record("slow", 1));
+  obs.offer(make_vector_record("slow", 1));
 
   // Wait until the slow handler is in flight.
   for (int i = 0; i < 50 && slow_calls.load() == 0; ++i) {
@@ -550,7 +550,7 @@ TEST(ObserverBase, SlowHandler_OnOneStream_DoesNotBlockOffer_ForAnother) {
   // mid-sleep on "slow", because offer() takes only the "fast" subscription's slot mutex.
   const auto t0 = std::chrono::steady_clock::now();
   for (int i = 0; i < 1000; ++i) {
-    obs.offer(make_joint_record("fast", static_cast<uint64_t>(i + 1)));
+    obs.offer(make_vector_record("fast", static_cast<uint64_t>(i + 1)));
   }
   const auto dt = std::chrono::steady_clock::now() - t0;
   obs.stop();
@@ -584,8 +584,7 @@ TEST(ObserverBase, MultiProducer_Offer_NoDataRaces) {
   for (int t = 0; t < kThreads; ++t) {
     producers.emplace_back([&obs, t]() {
       for (int i = 0; i < kPerThread; ++i) {
-        obs.offer(make_joint_record("arm",
-                                    static_cast<uint64_t>(t * kPerThread + i + 1)));
+        obs.offer(make_vector_record("arm", static_cast<uint64_t>(t * kPerThread + i + 1)));
       }
     });
   }

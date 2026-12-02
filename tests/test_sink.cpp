@@ -23,9 +23,9 @@
 #include "trossen_sdk/io/sink.hpp"
 
 using trossen::data::ImageRecord;
-using trossen::data::JointStateRecord;
 using trossen::data::RecordBase;
 using trossen::data::Timestamp;
+using trossen::data::VectorRecord;
 using trossen::io::Sink;
 using trossen::io::backends::NullBackend;
 
@@ -63,7 +63,7 @@ TEST(SinkTest, DoubleStart_DoesNotCrash) {
   sink.start();
   sink.start();  // second start should be no-op
 
-  auto rec = std::make_shared<JointStateRecord>();
+  auto rec = std::make_shared<VectorRecord>();
   rec->seq = 1;
   rec->id = "test";
   sink.enqueue(rec);
@@ -101,7 +101,7 @@ TEST(SinkTest, EnqueueAndDrain_SingleRecord) {
   Sink sink(backend);
   sink.start();
 
-  auto rec = std::make_shared<JointStateRecord>();
+  auto rec = std::make_shared<VectorRecord>();
   rec->seq = 42;
   rec->id = "arm/joints";
   sink.enqueue(rec);
@@ -122,7 +122,7 @@ TEST(SinkTest, EnqueueAndDrain_MultipleRecords) {
 
   constexpr int N = 100;
   for (int i = 0; i < N; ++i) {
-    auto rec = std::make_shared<JointStateRecord>();
+    auto rec = std::make_shared<VectorRecord>();
     rec->seq = i;
     rec->id = "arm/joints";
     sink.enqueue(rec);
@@ -140,7 +140,7 @@ TEST(SinkTest, Emplace_ConstructsAndDrains) {
   Sink sink(backend);
   sink.start();
 
-  sink.emplace<JointStateRecord>();
+  sink.emplace<VectorRecord>();
 
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
   sink.stop();
@@ -158,7 +158,7 @@ TEST(SinkTest, Stop_DrainsRemainingRecords) {
   // Enqueue a batch, then immediately stop
   constexpr int N = 50;
   for (int i = 0; i < N; ++i) {
-    auto rec = std::make_shared<JointStateRecord>();
+    auto rec = std::make_shared<VectorRecord>();
     rec->seq = i;
     rec->id = "arm/joints";
     sink.enqueue(rec);
@@ -178,7 +178,7 @@ TEST(SinkTest, ProcessedCount_AccurateAfterDrain) {
   sink.start();
 
   for (int i = 0; i < 10; ++i) {
-    sink.emplace<JointStateRecord>();
+    sink.emplace<VectorRecord>();
   }
 
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -198,7 +198,7 @@ TEST(SinkTest, EnqueueNull_IsIgnored) {
   sink.enqueue(nullptr);
 
   // Enqueue a real record to verify pipeline still works
-  auto rec = std::make_shared<JointStateRecord>();
+  auto rec = std::make_shared<VectorRecord>();
   rec->seq = 1;
   rec->id = "test";
   sink.enqueue(rec);
@@ -223,7 +223,7 @@ TEST(SinkTest, MultiProducerDrain) {
   for (int t = 0; t < NUM_THREADS; ++t) {
     producers.emplace_back([&sink, t]() {
       for (int i = 0; i < RECORDS_PER_THREAD; ++i) {
-        auto rec = std::make_shared<JointStateRecord>();
+        auto rec = std::make_shared<VectorRecord>();
         rec->seq = t * RECORDS_PER_THREAD + i;
         rec->id = "thread_" + std::to_string(t);
         sink.enqueue(rec);
@@ -252,7 +252,7 @@ TEST(SinkTest, LargeBatch_DrainedCompletely) {
 
   constexpr int N = 2000;
   for (int i = 0; i < N; ++i) {
-    auto rec = std::make_shared<JointStateRecord>();
+    auto rec = std::make_shared<VectorRecord>();
     rec->seq = i;
     rec->id = "large_batch";
     sink.enqueue(rec);
@@ -271,7 +271,7 @@ TEST(SinkTest, Destructor_StopsCleanly) {
     sink.start();
 
     for (int i = 0; i < 10; ++i) {
-      sink.emplace<JointStateRecord>();
+      sink.emplace<VectorRecord>();
     }
     // Sink goes out of scope here -- destructor should call stop()
   }
@@ -286,9 +286,9 @@ TEST(SinkTest, MixedRecordTypes) {
   Sink sink(backend);
   sink.start();
 
-  auto joint = std::make_shared<JointStateRecord>();
-  joint->id = "arm/joints";
-  sink.enqueue(joint);
+  auto vector = std::make_shared<VectorRecord>();
+  vector->id = "arm/position";
+  sink.enqueue(vector);
 
   auto img = std::make_shared<ImageRecord>();
   img->id = "cam/color";
@@ -318,7 +318,7 @@ TEST(SinkTest, Stop_LeavesBackendOpen) {
   auto backend = std::make_shared<CloseCountingBackend>();
   Sink sink(backend);
   sink.start();
-  sink.emplace<JointStateRecord>();
+  sink.emplace<VectorRecord>();
 
   sink.stop();
 
@@ -341,7 +341,7 @@ TEST(SinkTest, StopDiscard_DropsQueuedRecords) {
   Sink sink(backend);
   constexpr int N = 1000;
   for (int i = 0; i < N; ++i) {
-    sink.emplace<JointStateRecord>();
+    sink.emplace<VectorRecord>();
   }
   sink.start();
 

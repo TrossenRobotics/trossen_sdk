@@ -16,8 +16,8 @@
 #include "trossen_sdk/data/record.hpp"
 #include "trossen_sdk/io/queue_adapter.hpp"
 
-using trossen::data::JointStateRecord;
 using trossen::data::RecordBase;
+using trossen::data::VectorRecord;
 using trossen::io::MoodyCamelQueueAdapter;
 
 // ============================================================================
@@ -27,7 +27,7 @@ using trossen::io::MoodyCamelQueueAdapter;
 TEST(QueueAdapterTest, EnqueueDequeue_SingleRecord) {
   MoodyCamelQueueAdapter queue;
 
-  auto rec = std::make_shared<JointStateRecord>();
+  auto rec = std::make_shared<VectorRecord>();
   rec->seq = 42;
   rec->id = "test_stream";
 
@@ -59,7 +59,7 @@ TEST(QueueAdapterTest, MultipleEnqueueDequeue_AllRecovered) {
 
   constexpr int N = 100;
   for (int i = 0; i < N; ++i) {
-    auto rec = std::make_shared<JointStateRecord>();
+    auto rec = std::make_shared<VectorRecord>();
     rec->seq = i;
     queue.enqueue(rec);
   }
@@ -88,7 +88,7 @@ TEST(QueueAdapterTest, ConcurrentEnqueue_AllDequeued) {
   for (int t = 0; t < NUM_THREADS; ++t) {
     producers.emplace_back([&queue, t]() {
       for (int i = 0; i < RECORDS_PER_THREAD; ++i) {
-        auto rec = std::make_shared<JointStateRecord>();
+        auto rec = std::make_shared<VectorRecord>();
         rec->seq = t * RECORDS_PER_THREAD + i;
         queue.enqueue(rec);
       }
@@ -118,7 +118,7 @@ TEST(QueueAdapterTest, ConcurrentEnqueue_AllDequeued) {
 TEST(QueueAdapterTest, DequeueAfterConsumed_ReturnsFalse) {
   MoodyCamelQueueAdapter queue;
 
-  auto rec = std::make_shared<JointStateRecord>();
+  auto rec = std::make_shared<VectorRecord>();
   queue.enqueue(rec);
 
   std::shared_ptr<RecordBase> out;
@@ -134,7 +134,7 @@ TEST(QueueAdapterTest, PolymorphicUse) {
   std::unique_ptr<trossen::io::QueueAdapter> queue =
     std::make_unique<MoodyCamelQueueAdapter>();
 
-  auto rec = std::make_shared<JointStateRecord>();
+  auto rec = std::make_shared<VectorRecord>();
   rec->seq = 99;
   queue->enqueue(rec);
 

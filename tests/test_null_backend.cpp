@@ -12,8 +12,8 @@
 #include "trossen_sdk/io/backends/null/null_backend.hpp"
 
 using trossen::data::ImageRecord;
-using trossen::data::JointStateRecord;
 using trossen::data::RecordBase;
+using trossen::data::VectorRecord;
 using trossen::io::backends::NullBackend;
 
 // TODO(lukeschmitt-tr): Add multithreading tests
@@ -41,10 +41,10 @@ TEST(NullBackendTest, WriteSingleRecord) {
   NullBackend backend;
   backend.open();
 
-  JointStateRecord record;
+  VectorRecord record;
   record.seq = 1;
   record.id = "test_joint";
-  record.positions = {1.0f, 2.0f, 3.0f};
+  record.values = {1.0f, 2.0f, 3.0f};
 
   backend.write(record);
 
@@ -56,13 +56,13 @@ TEST(NullBackendTest, WriteMultipleRecords) {
   NullBackend backend;
   backend.open();
 
-  JointStateRecord record1;
+  VectorRecord record1;
   record1.seq = 1;
 
-  JointStateRecord record2;
+  VectorRecord record2;
   record2.seq = 2;
 
-  JointStateRecord record3;
+  VectorRecord record3;
   record3.seq = 3;
 
   backend.write(record1);
@@ -77,10 +77,10 @@ TEST(NullBackendTest, WriteBatch) {
   NullBackend backend;
   backend.open();
 
-  JointStateRecord record1;
+  VectorRecord record1;
   record1.seq = 1;
 
-  JointStateRecord record2;
+  VectorRecord record2;
   record2.seq = 2;
 
   ImageRecord record3;
@@ -108,7 +108,7 @@ TEST(NullBackendTest, WriteBatchSingleRecord) {
   NullBackend backend;
   backend.open();
 
-  JointStateRecord record;
+  VectorRecord record;
   record.seq = 42;
 
   std::vector<const RecordBase*> batch = {&record};
@@ -122,11 +122,11 @@ TEST(NullBackendTest, MixedWriteOperations) {
   NullBackend backend;
   backend.open();
 
-  JointStateRecord record1;
+  VectorRecord record1;
   backend.write(record1);  // count = 1
 
-  JointStateRecord record2;
-  JointStateRecord record3;
+  VectorRecord record2;
+  VectorRecord record3;
   std::vector<const RecordBase*> batch = {&record2, &record3};
   backend.write_batch(batch);  // count = 3
 
@@ -141,7 +141,7 @@ TEST(NullBackendTest, Flush) {
   NullBackend backend;
   backend.open();
 
-  JointStateRecord record;
+  VectorRecord record;
   backend.write(record);
 
   EXPECT_NO_THROW(backend.flush());
@@ -153,7 +153,7 @@ TEST(NullBackendTest, Close) {
   NullBackend backend;
   backend.open();
 
-  JointStateRecord record;
+  VectorRecord record;
   backend.write(record);
 
   EXPECT_NO_THROW(backend.close());
@@ -166,7 +166,7 @@ TEST(NullBackendTest, WriteAfterClose) {
   backend.open();
   backend.close();
 
-  JointStateRecord record;
+  VectorRecord record;
   backend.write(record);
 
   EXPECT_EQ(backend.count(), 1);
@@ -177,7 +177,7 @@ TEST(NullBackendTest, LargeBatch) {
   NullBackend backend;
   backend.open();
 
-  std::vector<JointStateRecord> records(1000);
+  std::vector<VectorRecord> records(1000);
   std::vector<const RecordBase*> batch;
   for (size_t i = 0; i < records.size(); ++i) {
     records[i].seq = i;
@@ -196,13 +196,13 @@ TEST(NullBackendTest, CounterAccuracy) {
 
   // Write 10 individual records
   for (int i = 0; i < 10; ++i) {
-    JointStateRecord record;
+    VectorRecord record;
     backend.write(record);
   }
   EXPECT_EQ(backend.count(), 10);
 
   // Write batch of 5
-  std::vector<JointStateRecord> records(5);
+  std::vector<VectorRecord> records(5);
   std::vector<const RecordBase*> batch;
   for (auto& rec : records) {
     batch.push_back(&rec);
@@ -212,7 +212,7 @@ TEST(NullBackendTest, CounterAccuracy) {
 
   // Write 3 more individual
   for (int i = 0; i < 3; ++i) {
-    JointStateRecord record;
+    VectorRecord record;
     backend.write(record);
   }
   EXPECT_EQ(backend.count(), 18);
@@ -223,9 +223,9 @@ TEST(NullBackendTest, DifferentRecordTypes) {
   NullBackend backend;
   backend.open();
 
-  JointStateRecord joint_record;
-  joint_record.positions = {1.0f, 2.0f};
-  backend.write(joint_record);
+  VectorRecord vector_record;
+  vector_record.values = {1.0f, 2.0f};
+  backend.write(vector_record);
 
   ImageRecord image_record;
   image_record.width = 640;
@@ -241,10 +241,8 @@ TEST(NullBackendTest, DataIsDiscarded) {
   backend.open();
 
   // Create a record with large data
-  JointStateRecord record;
-  record.positions.resize(10000, 1.0f);
-  record.velocities.resize(10000, 2.0f);
-  record.efforts.resize(10000, 3.0f);
+  VectorRecord record;
+  record.values.resize(30000, 1.0f);
 
   // Write should succeed and count should increment
   backend.write(record);
