@@ -156,3 +156,25 @@ std::shared_ptr<const StreamLayout> StreamLayoutBuilder::build() const {
 }
 
 }  // namespace trossen::data
+
+namespace nlohmann {
+
+trossen::data::StreamLayout adl_serializer<trossen::data::StreamLayout>::from_json(const json& j) {
+  trossen::data::StreamLayoutBuilder builder;
+  for (const auto& stream : j.get_ref<const json::array_t&>()) {
+    builder.add(stream.at("producer").get<std::string>(), stream.get<trossen::data::StreamSpec>());
+  }
+  return *builder.build();
+}
+
+void adl_serializer<trossen::data::StreamLayout>::to_json(
+  json& j, const trossen::data::StreamLayout& layout) {
+  j = json::array();
+  for (const auto& entry : layout.entries()) {
+    json stream = entry.spec;
+    stream["producer"] = entry.producer_id;
+    j.push_back(std::move(stream));
+  }
+}
+
+}  // namespace nlohmann

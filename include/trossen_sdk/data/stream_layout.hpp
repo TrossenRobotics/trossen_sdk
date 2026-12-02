@@ -13,6 +13,8 @@
 #include <string_view>
 #include <vector>
 
+#include "nlohmann/json.hpp"
+
 #include "trossen_sdk/data/stream_spec.hpp"
 
 namespace trossen::data {
@@ -53,7 +55,7 @@ struct StreamEntry {
 /**
  * @brief The streams of a session, in the order their producers were added; read-only.
  *
- * Make one with StreamLayoutBuilder.
+ * Make one with StreamLayoutBuilder, or read one from JSON.
  */
 class StreamLayout {
 public:
@@ -156,5 +158,35 @@ private:
 };
 
 }  // namespace trossen::data
+
+namespace nlohmann {
+
+/**
+ * @brief JSON form of a layout: an array of streams in order, each the stream's JSON (see
+ * StreamSpec) plus "producer".
+ */
+template <>
+struct adl_serializer<trossen::data::StreamLayout> {
+  /**
+   * @brief Read a layout, checking each stream as StreamLayoutBuilder::add does.
+   *
+   * @param j A JSON array of streams.
+   * @return The layout.
+   * @throws std::invalid_argument If a stream is invalid or refused by StreamLayoutBuilder::add.
+   * @throws nlohmann::json::exception If @p j is not an array, or a key is missing or has the
+   * wrong JSON type.
+   */
+  static trossen::data::StreamLayout from_json(const json& j);
+
+  /**
+   * @brief Write a layout.
+   *
+   * @param j The JSON value to write.
+   * @param layout The layout.
+   */
+  static void to_json(json& j, const trossen::data::StreamLayout& layout);
+};
+
+}  // namespace nlohmann
 
 #endif  // TROSSEN_SDK__DATA__STREAM_LAYOUT_HPP_

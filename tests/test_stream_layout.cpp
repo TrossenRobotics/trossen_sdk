@@ -1,6 +1,6 @@
 /**
  * @file test_stream_layout.cpp
- * @brief Unit tests for the stream layout and its builder.
+ * @brief Unit tests for the stream layout, its builder and its JSON form.
  */
 
 #include <stdexcept>
@@ -9,12 +9,14 @@
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "nlohmann/json.hpp"
 
 #include "trossen_sdk/data/stream_layout.hpp"
 #include "trossen_sdk/data/stream_spec.hpp"
 
 using trossen::data::ImageStreamSpec;
 using trossen::data::PixelFormat;
+using trossen::data::StreamLayout;
 using trossen::data::StreamLayoutBuilder;
 using trossen::data::StreamRole;
 using trossen::data::StreamSpec;
@@ -200,6 +202,33 @@ TEST(StreamLayoutBuilder, RefusedStreamAddsNothing) {
   const auto layout = builder.build();
   EXPECT_EQ(layout->find("base/velocity"), nullptr);
   EXPECT_EQ(layout->action(), (std::vector<std::string>{"linear"}));
+}
+
+// A layout writes an array of streams in order and reads back equal.
+TEST(StreamLayoutJson, RoundTrip) {
+  const auto layout = solo().build();
+  const nlohmann::json j = *layout;
+  ASSERT_TRUE(j.is_array());
+  ASSERT_EQ(j.size(), 5U);
+  EXPECT_EQ(j[0], (nlohmann::json{{"producer", "leader"},
+                                  {"kind", "vector"},
+                                  {"id", "position"},
+                                  {"rate_hz", 30.0},
+                                  {"role", "action"},
+                                  {"names", kPositionNames}}));
+  EXPECT_EQ(j[4].at("kind"), "image");
+  EXPECT_EQ(j.get<StreamLayout>(), *layout);
+}
+
+// Reading a layout runs the builder's checks.
+TEST(StreamLayoutJson, FromJsonChecksStreams) {
+  StreamLayoutBuilder builder;
+  builder.add("leader_left", vector_stream("position", StreamRole::kAction, kPositionNames));
+  nlohmann::json j = *builder.build();
+  nlohmann::json repeated = j[0];
+  repeated["producer"] = "leader_right";
+  j.push_back(repeated);
+  EXPECT_THROW(j.get<StreamLayout>(), std::invalid_argument);
 }
 
 // Layouts with the same streams in a different order are not equal.
