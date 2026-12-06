@@ -103,17 +103,4 @@ bool perform_sanity_check(
  */
 bool interruptible_sleep(std::chrono::duration<double> duration);
 
-/**
- * @brief Announce a message via text-to-speech (spd-say)
- *
- * Returns once the message has been handed to the speech daemon. Announcements are best
- * effort: a missing spd-say, or a daemon that drops the message, is not reported to the
- * caller.
- * Message is passed directly to spd-say via posix_spawn (no shell involved),
- * so all characters are safe and no sanitization is needed.
- *
- * @param message Text to speak; empty messages are ignored
- */
-void announce(const std::string& message);
-
 }  // namespace trossen::utils
