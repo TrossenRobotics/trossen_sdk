@@ -9,7 +9,7 @@ It has the same screens, timings, people and tasks as `~/rivet_collection_app`; 
 | `status_display.py` | Turns the recorder's `[status]` lines into RECORDING, RESET, GET READY, STOPPED and STARTING, known errors into plain-language problems, and `[rates]` lines into the records-per-second box |
 | `config.yaml` | People, tasks, timings, folders, the `trossen_rivet` program and its robot config. Reread at every START NEW SESSION |
 | `start_session.sh` | Names the dataset, refuses while any recorder runs, starts `session_run.sh` in tmux session `sdk_session` |
-| `session_run.sh` | Applies the arm tolerances with `~/ali/rivet_scripts/arm_limits.py apply`, logs `tegrastats` and memory, runs `trossen_rivet` |
+| `session_run.sh` | Applies the arm tolerances with `~/ali/rivet_scripts/arm_limits.py apply`, logs `tegrastats`, memory, and the kernel and camera daemon messages (`<session>_kernel.log`), runs `trossen_rivet` |
 | `copy_to_usb.sh` | Copies sessions to the stick, checks every file by SHA-256 read back from the stick, then deletes them from the Rivet |
 | `run_operator_app.sh` | Starts the app in tmux session `sdk_operator`; refuses while the LeRobot app (tmux `operator`) is up |
 | `rivet-sdk-operator-app.desktop` | Starts the app when the desktop starts; installed on the rig in `~/.config/autostart/`, with the LeRobot app's entry set to `Hidden=true` |

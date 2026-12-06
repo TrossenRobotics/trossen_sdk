@@ -19,6 +19,13 @@ else
 fi
 tegrastats --interval 5000 --logfile "${LOG}_tegrastats.log" &
 TS=$!
+# Kernel messages (the GMSL camera driver and capture errors) and the two camera daemons, kept with the
+# session. The robot's journal can't be relied on for them: it boots with its clock at 1969 until chrony
+# syncs, so a boot's entries sort as the oldest and are deleted first when the journal reaches its size cap.
+journalctl --follow --no-pager --output=short-iso --since=now \
+  _TRANSPORT=kernel + _SYSTEMD_UNIT=nvargus-daemon.service + _SYSTEMD_UNIT=zed_x_daemon.service \
+  > "${LOG}_kernel.log" 2>&1 &
+JK=$!
 (
   echo "time,mem_available_mb,swap_used_mb,recorder_rss_mb"
   while sleep 2; do
@@ -39,7 +46,7 @@ echo "== Recording $D: $NUM episode(s) of up to ${EP_S}s, reset ${RESET_S}s -> $
   --set "session.max_episodes=$NUM" --set "session.max_duration=$EP_S" --set "session.reset_duration=$RESET_S" \
   2>&1 | tee "${LOG}.log"
 status=${PIPESTATUS[0]}
-kill $TS $MW 2>/dev/null
+kill $TS $MW $JK 2>/dev/null
 echo "== Finished (exit $status): $ROOT"
 if [ "${PRACTICE:-0}" = "1" ]; then
   rm -rf -- "$ROOT"
