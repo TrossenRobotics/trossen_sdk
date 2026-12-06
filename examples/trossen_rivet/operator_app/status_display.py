@@ -10,6 +10,12 @@ using the "[status] <time> <what>" lines the recorder prints:
     gray    STARTING    connecting to the hardware and moving to the start pose
 Known errors in the log (camera did not open, arm limit, lift, base, ...) become short plain-language
 lines in Session.problems, for the operator to see and write on the error log sheet.
+Session.camera_failures counts the log lines that mean the cameras stopped working, and
+Session.health_since_failure counts the camera FPS health lines printed after the newest of them (the
+recorder prints them only while frames arrive). operator_app.py uses both to restart the camera service.
+Session.rates holds the newest "[rates] <stream>=<records per second> ..." line, which the recorder prints
+once a second while an episode records, and Session.rate_rows() pairs each rate with the rate the robot
+config asks for. A camera stream at 0 in CAMERA_ZERO_LINES rate lines in a row counts as a camera failure.
 It only reads the log, so it cannot affect the recording. Run alone it is a fullscreen status
 screen (Esc or q closes it); operator_app.py imports Session, newest_log and describe from here.
 
@@ -17,6 +23,7 @@ screen (Esc or q closes it); operator_app.py imports Session, newest_log and des
 """
 
 import json
+import math
 import re
 import subprocess
 import sys
@@ -39,12 +46,13 @@ SESSION_LOG = re.compile(r"[a-z0-9_]+_\d{8}_\d{4}\.log")  # not the _mem.csv / _
 # Known errors: (pattern, what the operator sees). The first match on a line wins. {cam} is the camera
 # the line names by serial, {arm} the arm or Glide the line names by address.
 PROBLEMS = [
-    (re.compile(r"Failed to open ZED camera S/N (\d+)"),
-     "Camera {cam} did not open. Check its cable, then power cycle the Rivet."),
-    (re.compile(r"\[ZedPushProducer\] grab\(\) failed"),
-     "A camera stopped sending pictures. Power cycle the Rivet if it happens again."),
-    (re.compile(r"illegal memory access|CANNOT_START_CAMERA_STREAM"),
-     "The camera system crashed. Restart the Rivet before the next session."),
+    (re.compile(r"Failed to open ZED camera S/N (\d+)"), "Camera {cam} did not open."),
+    (re.compile(r"\[session\] camera '(\w+)' sent no frames"),
+     "The {stream} stopped, so the session was stopped."),
+    (re.compile(r"\[ZedPushProducer\] grab\(\) failed"), "The cameras stopped sending pictures."),
+    (re.compile(r"illegal memory access|CANNOT_START_CAMERA_STREAM"), "The camera system crashed."),
+    (re.compile(r"^\[operator_app\] .* recorder killed"),
+     "The session was stuck stopping and was ended. Its last episode file needs mcap recover."),
     (re.compile(r"lost contact with the arm screen"), "An arm lost contact with its screen. Do the red arm steps (sheet 4)."),
     (re.compile(r"Joint limit exceeded|velocity limit exceeded"),
      "An arm went past a limit and stopped. Do the red arm steps (sheet 4)."),
@@ -61,6 +69,17 @@ PROBLEMS = [
     (re.compile(r"staging failed"), "The robot could not move to its start pose. Tell an engineer."),
     (re.compile(r"WARNING: could not apply arm tolerances"), "Arm settings were not applied. Tell an engineer."),
 ]
+# Lines that mean the cameras stopped working: one did not open, grab() failed, or the camera stack crashed.
+CAMERA_FAILURE = re.compile(r"Failed to open ZED camera|\[ZedPushProducer\] grab\(\) failed|"
+                            r"illegal memory access|CANNOT_START_CAMERA_STREAM|"
+                            r"\[session\] camera '\w+' sent no frames")
+# Each camera prints this about every 10 s while it delivers frames, and stops when grab() fails.
+CAMERA_HEALTH = re.compile(r"\[ZedPushProducer\] FPS health:")
+RATES = re.compile(r"\[rates\](.*)")
+RATE = re.compile(r"([\w.-]+)=([\d.]+)")
+CAMERA_ZERO_LINES = 3  # a camera stream at 0 in this many rate lines in a row counts as a camera failure
+RATES_STALE_S = 3  # rates read longer ago than this show as unknown
+MIN_SHOWN_HZ = 5  # streams polled slower than this (host health) are not shown: their 1 s counts jump
 # Any other failure line, minus the noise of a normal shutdown.
 FAILURE = re.compile(r"^(?:Error: |terminate called|.*what\(\): )(.+)")
 NOT_A_PROBLEM = re.compile(r"spd-say")
@@ -69,6 +88,11 @@ MAX_PROBLEMS = 4  # newest first on screen; the full log stays in PARENT/logs
 CAMERA_NAMES = {"camera_main": "head", "camera_left": "left wrist", "camera_right": "right wrist"}
 ARM_NAMES = {"follower_left": "left arm", "follower_right": "right arm",
              "glide_left": "left Glide", "glide_right": "right Glide"}
+STREAM_NAMES = {"camera_main": "head camera", "camera_main_right": "head camera, right eye",
+                "camera_left": "left wrist camera", "camera_right": "right wrist camera",
+                **ARM_NAMES, "follower_left_command": "left arm commands",
+                "follower_right_command": "right arm commands", "trossen_base": "base",
+                "trossen_base_imu": "base IMU", "trossen_base_command": "base commands"}
 
 # The recorder itself (the trossen_rivet program), not shells or ssh commands whose command line
 # merely mentions it.
@@ -83,6 +107,35 @@ def robot_names(robot_config: Path | None) -> tuple[dict[str, str], dict[str, st
     cameras = {str(c["serial_number"]): CAMERA_NAMES.get(c["id"], c["id"]) for c in hw.get("cameras", [])}
     arms = {a["ip_address"]: ARM_NAMES.get(i, i) for i, a in hw.get("arms", {}).items()}
     return cameras, arms
+
+
+def expected_rates(robot_config: Path | None) -> tuple[dict[str, float | None], set[str]]:
+    """Records per second each recorded stream should reach, by stream id with the cameras first, and
+    the camera stream ids, from the robot config the recorder runs. The rate is None for the base IMU,
+    which sends every sample it has buffered on each poll."""
+    if robot_config is None:
+        return {}, set()
+    cfg = json.loads(robot_config.read_text())
+    cams = cfg["hardware"].get("cameras", [])
+    fps = {c["id"]: float(c.get("fps", 30)) for c in cams}
+    right = {c["id"] for c in cams if c.get("capture_right")}
+    cameras: dict[str, float | None] = {}
+    others: dict[str, float | None] = {}
+    for p in cfg.get("producers", []):
+        sid, kind, hz = p.get("stream_id"), p.get("type", ""), p.get("poll_rate_hz")
+        if sid is None or kind == "log_capture":
+            continue
+        if kind == "zed_camera":
+            cam = p.get("hardware_id", sid)
+            cameras[sid] = fps.get(cam, 30.0)
+            if cam in right:
+                cameras[sid + "_right"] = cameras[sid]
+        elif kind == "trossen_base_imu":
+            others[sid] = None
+        elif hz and hz >= MIN_SHOWN_HZ:
+            # The recorder's scheduler rounds each poll period down to whole milliseconds.
+            others[sid] = 1000 / math.floor(1000 / hz)
+    return cameras | others, set(cameras)
 
 
 def recorder_pids() -> list[int]:
@@ -111,6 +164,13 @@ class Session:
         self.since = datetime.now()
         self.exited = False
         self.problems: list[str] = []  # "HH:MM what happened", oldest first, no repeats
+        self.camera_failures = 0  # lines matching CAMERA_FAILURE so far
+        self.health_since_failure = 0  # CAMERA_HEALTH lines after the newest CAMERA_FAILURE line
+        self.expected, self.camera_streams = expected_rates(robot_config)
+        self.rates: dict[str, float] = {}  # the newest [rates] line of the episode recording now
+        self.rates_mono = 0.0  # time.monotonic() when it was read
+        self.rates_seen = False  # the recorder printed a rates line in this session
+        self.zero_lines: dict[str, int] = {}  # rate lines in a row with the camera stream at 0
         self.last_seen: datetime | None = None
 
     def _note(self, line: str, when: datetime) -> None:
@@ -120,13 +180,48 @@ class Session:
             if m := pattern.search(line):
                 named = m.group(1) if m.lastindex else None  # a serial or an IP address, when the line has one
                 cam = f"{self.cameras.get(named, 'camera')} ({named})" if named else "?"
-                text = message.format(cam=cam, arm=self.arms.get(named, named))
+                text = message.format(cam=cam, arm=self.arms.get(named, named),
+                                      stream=STREAM_NAMES.get(named, named))
                 break
         else:
             if (m := FAILURE.search(line)) and not NOT_A_PROBLEM.search(line):
                 text = f"Error: {m.group(1)[:120]}"
-        if text and not any(p.endswith(text) for p in self.problems):
+        if text:
+            self._add_problem(text, when)
+
+    def _add_problem(self, text: str, when: datetime) -> None:
+        if not any(p.endswith(text) for p in self.problems):
             self.problems.append(f"{when:%H:%M}  {text}")
+
+    def _rates(self, rates: dict[str, float], when: datetime) -> None:
+        """Keep the newest rates. A camera stream at 0 in CAMERA_ZERO_LINES lines in a row counts as a
+        camera failure, for every line it stays at 0; a line with every camera above 0 counts as camera
+        health, like an FPS health line."""
+        self.rates, self.rates_mono, self.rates_seen = rates, time.monotonic(), True
+        cams = [c for c in self.camera_streams if c in rates]
+        for c in cams:
+            self.zero_lines[c] = self.zero_lines.get(c, 0) + 1 if rates[c] == 0 else 0
+        stopped = [c for c in cams if self.zero_lines[c] >= CAMERA_ZERO_LINES]
+        if stopped:
+            self.camera_failures += 1
+            self.health_since_failure = 0
+            for c in stopped:
+                self._add_problem(f"The {STREAM_NAMES.get(c, c)} stopped.", when)
+        elif cams and all(rates[c] > 0 for c in cams):
+            self.health_since_failure += 1
+
+    def rate_rows(self) -> list[tuple[str, float | None, float | None]]:
+        """(plain name, records per second, expected records per second) for each stream the robot
+        config records, or for each stream in the newest rates line when there is no robot config.
+        The rate is None until the episode's first rates line and once the newest is RATES_STALE_S old;
+        a stream missing from a fresh line sent nothing. The expected rate is None where it is unknown.
+        Empty when the recorder prints no rates lines."""
+        if not self.rates_seen:
+            return []
+        fresh = time.monotonic() - self.rates_mono <= RATES_STALE_S
+        ids = list(self.expected) or list(self.rates)
+        return [(STREAM_NAMES.get(i, i), self.rates.get(i, 0.0) if fresh else None, self.expected.get(i))
+                for i in ids]
 
     def _status(self, what: str, fields: dict[str, int], when: datetime) -> None:
         if what == "session":
@@ -135,6 +230,7 @@ class Session:
             self.reset_s = fields.get("reset_s")
         elif what == "recording":
             self.state, self.episode, self.since = "RECORDING", fields.get("episode", 0), when
+            self.rates, self.rates_mono, self.zero_lines = {}, 0.0, {}
         elif what == "reset":
             self.state, self.since = "RESET", when
             self.redo = bool(fields.get("rerecord"))
@@ -144,10 +240,14 @@ class Session:
             self.state, self.exited = "STOPPED", True
 
     def update(self) -> None:
-        with self.path.open(errors="replace") as f:
-            f.seek(self.offset)
-            chunk = self.partial + f.read()
-            self.offset = f.tell()
+        # A log deleted by hand keeps the state parsed so far.
+        try:
+            with self.path.open(errors="replace") as f:
+                f.seek(self.offset)
+                chunk = self.partial + f.read()
+                self.offset = f.tell()
+        except FileNotFoundError:
+            return
         lines = chunk.split("\n")
         self.partial = lines.pop()  # a line still being written is parsed on the next poll
         for line in lines:
@@ -157,7 +257,14 @@ class Session:
             when = self.last_seen or datetime.now()  # a line with no time of its own gets the last one
             if m := STATUS.match(line):
                 self._status(m.group(2), {k: int(v) for k, v in FIELD.findall(m.group(3))}, when)
+            elif m := RATES.search(line):
+                self._rates({k: float(v) for k, v in RATE.findall(m.group(1))}, when)
             else:
+                if CAMERA_FAILURE.search(line):
+                    self.camera_failures += 1
+                    self.health_since_failure = 0
+                elif CAMERA_HEALTH.search(line):
+                    self.health_since_failure += 1
                 self._note(line, when)
 
 
@@ -171,7 +278,10 @@ def describe(s: Session | None, running: bool) -> tuple[str, str, str, str]:
     if s is None:
         return "STOPPED", "STOPPED", "no session yet", ""
     state = s.state
-    idle = time.time() - s.path.stat().st_mtime
+    try:
+        idle = time.time() - s.path.stat().st_mtime
+    except FileNotFoundError:
+        idle = float("inf")
     if state != "STOPPED" and not running and (state != "STARTING" or idle > STALE_S):
         state = "STOPPED"
     elapsed = int((datetime.now() - s.since).total_seconds())

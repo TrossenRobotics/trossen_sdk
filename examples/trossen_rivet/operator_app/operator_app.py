@@ -5,7 +5,7 @@ Same screens and Glide buttons as ~/rivet_collection_app; the recorder is trosse
 writes one MCAP file per episode.
 
 Pages, one decision each:
-  HOME      session status, START NEW SESSION, USB stick with an EJECT button
+  HOME      session status, START NEW SESSION, RESTART CAMERAS, USB stick with an EJECT button
   LIFT      the lift moves to the middle at the start: animation of the arms hitting a table, then
             NOTHING IN THE WAY or HOW TO MOVE THE ROBOT
   MOVE      FlySky remote animation (power on, all switches up, joysticks) and driving back to a safe spot
@@ -13,14 +13,27 @@ Pages, one decision each:
   2 TASK    pick the task (tasks in config.yaml) and PRACTICE (recorded, then deleted) or REAL DATA
   3 COUNT   how many episodes (episode_choices per task in config.yaml)
   4 SAFETY  the robot will move: checklist, Glide buttons; YES, START
-  LIVE      big status while a session runs; during a reset a SKIP RESET button starts the next episode
+  LIVE      big status while a session runs; during a reset a SKIP RESET button starts the next episode;
+            while an episode records, the records per second of every camera, arm, Glide and base stream
 HOME and LIVE also show the session's known errors (camera, arm, bumper, ...) in plain words.
 Finished real sessions move to the USB stick automatically (copy, byte check, delete from the robot).
 Ending an episode early, re-recording and stopping also work from the left Glide buttons.
 SKIP RESET sends SIGUSR1 to the recorder, which ends its reset.
+Camera failures (a camera did not open, grab() failed, or a camera stream reads 0 records per second)
+are recovered without a power cycle. The recorder ends the session itself, saving the episode, once a
+camera has sent no frames for RECORDER_STALL_S. If it is still running CAMERA_STOP_AFTER_S after the
+failures began and they have not cleared, the app stops it with SIGINT, which saves the episode as
+Ctrl+C does. With failed cameras the stop can hang (ZedPushProducer::stop() waits for a camera thread
+stuck in grab()), so a session with camera failures that is still stopping KILL_AFTER_S after the stop
+began is ended with SIGKILL. Its last episode's MCAP then has no footer; the app notes in the session log
+and on screen that it needs `mcap recover`. Once the recorder has exited, the app restarts the camera
+service (nvargus-daemon and zed_x_daemon) and checks that the ZED SDK lists every camera in the robot
+config again. RESTART CAMERAS on HOME does the same restart by hand.
 
     DISPLAY=:0 python3 operator_app.py              # on the rig
     python3 operator_app.py --dry-run --size 540x960   # screen test: fake session, no robot
+    python3 operator_app.py --dry-run --dry-camera-fault --size 540x960   # screen test of camera recovery
+    python3 operator_app.py --dry-run --dry-camera-fault --dry-stop-hangs --size 540x960   # ... and the kill
 """
 
 import argparse
@@ -35,13 +48,14 @@ import tempfile
 import threading
 import time
 import tkinter as tk
+import traceback
 from datetime import datetime
 from pathlib import Path
 
 import yaml
 
 from status_display import (COLORS, MAX_PROBLEMS, TEXT, Session, describe, newest_log, recorder_pids,
-                            recorder_running)
+                            recorder_running, robot_names)
 
 HERE = Path(__file__).resolve().parent
 POLL_MS = 250
@@ -53,6 +67,23 @@ DISABLED = "#777777"
 BLUE = "#1f5fbf"
 ORANGE = "#e07000"
 LIGHT = "#d0d0d0"
+GREEN_TEXT, YELLOW_TEXT, RED_TEXT, GRAY_TEXT = "#7dff9a", "#ffd24d", "#ff8080", "#aaaaaa"
+RATE_LOW = 0.9  # a stream below this share of its expected records per second shows yellow
+
+# rivet-01's sudoers allows exactly this command without a password.
+CAMERA_RESTART = ["sudo", "-n", "/usr/bin/systemctl", "restart", "nvargus-daemon", "zed_x_daemon"]
+# trossen_rivet stops the session after a camera sends no frames for this long (session.camera_stall_timeout
+# in the robot config, 15 s when it is not set).
+RECORDER_STALL_S = 15
+CAMERA_STOP_AFTER_S = 20  # the app stops a running session whose camera failures have lasted this long
+CAMERA_QUIET_S = 5  # failures count as continuing while the newest one is at most this old
+CAMERA_FIND_S = 40  # how long to wait for every camera to be listed again after the restart
+# A normal stop takes about 5 s. A session with camera failures still stopping this long after the stop
+# began is killed.
+KILL_AFTER_S = 30
+# Prints the serials of the ZED cameras that are connected and not opened by any process.
+LIST_CAMERAS = ("import pyzed.sl as sl; print(' '.join(str(d.serial_number) for d in sl.Camera.get_device_list() "
+                "if d.camera_state == sl.CAMERA_STATE.AVAILABLE))")
 
 ANIM = HERE / "anim"
 LIFT_CHECK = ["lift_check"]
@@ -148,15 +179,100 @@ def fmt_min(seconds: int) -> str:
     return f"{seconds // 60} min" if seconds % 60 == 0 else f"{seconds / 60:.1f} min"
 
 
-class DryRun:
-    """Fake recorder for screen tests: writes a short session log and a small dataset, moves no robot."""
+def rate_text(rate: float | None, want: float | None) -> tuple[str, str]:
+    """Text and color for one stream's records per second: red at 0, yellow below RATE_LOW of the
+    expected rate, green otherwise, gray -- when unknown."""
+    if rate is None:
+        return "--", GRAY_TEXT
+    text = f"{rate:.0f}" if rate >= 100 or rate == 0 else f"{rate:.1f}"
+    if rate == 0:
+        return text, RED_TEXT
+    if want is not None and rate < RATE_LOW * want:
+        return text, YELLOW_TEXT
+    return text, GREEN_TEXT
 
-    def __init__(self) -> None:
+
+def available_cameras() -> set[str]:
+    """Serials of the ZED cameras listed as available. The listing runs in its own process, so a hung
+    camera stack cannot freeze the screen."""
+    try:
+        r = subprocess.run(["python3", "-c", LIST_CAMERAS], capture_output=True, text=True, timeout=20)
+    except subprocess.TimeoutExpired:
+        return set()
+    return set(r.stdout.split())
+
+
+def restart_camera_service(serials: list[str]) -> list[str]:
+    """Restart nvargus-daemon and zed_x_daemon, then wait up to CAMERA_FIND_S for every serial to be
+    listed. Returns the serials still missing. Raises RuntimeError if the restart command fails."""
+    try:
+        r = subprocess.run(CAMERA_RESTART, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RuntimeError(str(e)) from e
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or r.stdout).strip() or f"exit status {r.returncode}")
+    deadline = time.monotonic() + CAMERA_FIND_S
+    missing = list(serials)
+    while missing and time.monotonic() < deadline:
+        time.sleep(3)
+        found = available_cameras()
+        missing = [s for s in serials if s not in found]
+    return missing
+
+
+# Robot config for DryRun, with rivet-01's cameras, producers and poll rates.
+DRY_ROBOT = {
+    "hardware": {
+        "cameras": [{"id": "camera_main", "serial_number": "57315038", "fps": 30, "capture_right": True},
+                    {"id": "camera_left", "serial_number": "94032439", "fps": 30},
+                    {"id": "camera_right", "serial_number": "90990657", "fps": 30}],
+        "arms": {"follower_left": {"ip_address": "192.168.1.5"}, "follower_right": {"ip_address": "192.168.1.4"},
+                 "glide_left": {"ip_address": "192.168.1.3"}, "glide_right": {"ip_address": "192.168.1.2"}},
+    },
+    "producers": [
+        {"type": "trossen_arm", "stream_id": "follower_left", "poll_rate_hz": 120.0},
+        {"type": "trossen_arm", "stream_id": "follower_right", "poll_rate_hz": 120.0},
+        {"type": "trossen_arm", "stream_id": "glide_left", "poll_rate_hz": 240.0},
+        {"type": "trossen_arm", "stream_id": "glide_right", "poll_rate_hz": 240.0},
+        {"type": "trossen_base", "stream_id": "trossen_base", "poll_rate_hz": 30.0},
+        {"type": "trossen_base_imu", "stream_id": "trossen_base_imu", "poll_rate_hz": 100.0},
+        {"type": "zed_camera", "hardware_id": "camera_main", "stream_id": "camera_main", "poll_rate_hz": 30.0},
+        {"type": "zed_camera", "hardware_id": "camera_left", "stream_id": "camera_left", "poll_rate_hz": 30.0},
+        {"type": "zed_camera", "hardware_id": "camera_right", "stream_id": "camera_right", "poll_rate_hz": 30.0},
+        {"type": "teleop_command", "stream_id": "follower_left_command", "poll_rate_hz": 120.0},
+        {"type": "teleop_command", "stream_id": "follower_right_command", "poll_rate_hz": 120.0},
+        {"type": "teleop_command", "stream_id": "trossen_base_command", "poll_rate_hz": 60.0},
+        {"type": "host_health", "stream_id": "host_health", "poll_rate_hz": 1.0},
+        {"type": "log_capture", "stream_id": "session"},
+    ],
+}
+# Records per second DryRun reports for each stream.
+DRY_RATES = {"camera_left": 30.0, "camera_main": 30.0, "camera_main_right": 30.0, "camera_right": 30.0,
+             "follower_left": 125.0, "follower_left_command": 125.0, "follower_right": 125.0,
+             "follower_right_command": 125.0, "glide_left": 250.0, "glide_right": 250.0, "host_health": 1.0,
+             "session": 0.0, "trossen_base": 30.3, "trossen_base_command": 62.5, "trossen_base_imu": 237.0}
+
+
+class DryRun:
+    """Fake recorder for screen tests: writes a short session log and a small dataset, moves no robot.
+    Prints a rates line every second while an episode records. With camera_fault, episodes last 40 s and
+    in the first one the left wrist camera stops 3 s in: its rate reads 0 and grab() failures are logged,
+    as the recorder does, until the recorder's stall stop RECORDER_STALL_S later or until `stop` is set
+    (the app's SIGINT). With stop_hangs, a session stopped that way never exits until `kill` is set (the
+    app's SIGKILL)."""
+
+    def __init__(self, camera_fault: bool = False, stop_hangs: bool = False) -> None:
         self.root = Path(tempfile.mkdtemp(prefix="operator_app_dry_"))
         self.usb = self.root / "usb"
         self.usb.mkdir()
+        self.robot_config = self.root / "robot_config.json"
+        self.robot_config.write_text(json.dumps(DRY_ROBOT))
         self.running = False
         self.skip = threading.Event()
+        self.camera_fault = camera_fault
+        self.stop = threading.Event()
+        self.stop_hangs = stop_hangs
+        self.kill = threading.Event()
 
     def start(self, env: dict) -> tuple[bool, str]:
         threading.Thread(target=self._run, args=(env,), daemon=True).start()
@@ -169,19 +285,48 @@ class DryRun:
         name = f"{'practice_' if practice else ''}{env['PREFIX']}_{env['OPERATOR'].lower()}_{datetime.now():%Y%m%d_%H%M}"
         log = parent / "logs" / f"{name}.log"
         log.parent.mkdir(parents=True, exist_ok=True)
-        ep_s, reset_s, num = 12, 20, int(env["NUM"])
+        ep_s, reset_s, num = 40 if self.camera_fault else 12, 20, int(env["NUM"])
 
         def say(text: str) -> None:
             with log.open("a") as f:
                 f.write(f"[status] {datetime.now():%Y-%m-%d %H:%M:%S} {text}\n")
 
+        self.stop.clear()
+        self.kill.clear()
         log.write_text("")
         say("staging")
         time.sleep(3)
         say(f"session episodes={num} episode_s={ep_s} reset_s={reset_s}")
+        stalled = False
         for ep in range(num):
             say(f"recording episode={ep}")
-            time.sleep(ep_s)
+            start = time.monotonic()
+            next_rates = start + 1
+            fault_at = start + 3 if self.camera_fault and ep == 0 else None
+            while time.monotonic() < start + ep_s and not self.stop.is_set():
+                now = time.monotonic()
+                dead = fault_at is not None and now >= fault_at
+                with log.open("a") as f:
+                    if dead:
+                        f.write("[ZedPushProducer] grab() failed: CAMERA REBOOTING\n")
+                    if now >= next_rates:
+                        next_rates += 1
+                        rates = {k: (0.0 if dead and k == "camera_left" else v * random.uniform(0.98, 1.0))
+                                 for k, v in DRY_RATES.items()}
+                        f.write("[rates] " + " ".join(f"{k}={v:.1f}" for k, v in rates.items()) + "\n")
+                    if dead and now - fault_at >= RECORDER_STALL_S:
+                        f.write(f"\n[session] camera 'camera_left' sent no frames for {RECORDER_STALL_S} s; "
+                                "stopping the session and saving the episode in progress.\n")
+                        stalled = True
+                if stalled:
+                    break
+                time.sleep(0.2)
+            if self.stop.is_set():
+                with log.open("a") as f:
+                    f.write("\n\nStopping at user request (Ctrl+C).\n")
+                break
+            if stalled:
+                break
             if ep < num - 1:
                 say("reset rerecord=0")
                 self.skip.clear()
@@ -194,6 +339,12 @@ class DryRun:
             data = parent / name
             data.mkdir(parents=True)
             (data / "episode_000000.mcap").write_bytes(random.randbytes(2_000_000))
+        if self.stop_hangs and (stalled or self.stop.is_set()):
+            with log.open("a") as f:
+                f.write("Stopping episode 0...\n")
+            self.kill.wait()
+            self.running = False
+            return
         time.sleep(2)
         say("exited")
         self.running = False
@@ -224,6 +375,8 @@ class OperatorApp:
         self.f_btn = ("DejaVu Sans", -(w // 17), "bold")
         self.f_text = ("DejaVu Sans", -(w // 28))
         self.f_bold = ("DejaVu Sans", -(w // 24), "bold")
+        self.f_small = ("DejaVu Sans", -(w // 34))
+        self.f_small_bold = ("DejaVu Sans", -(w // 34), "bold")
 
         # choices made in the wizard
         self.operator: str | None = None
@@ -241,6 +394,18 @@ class OperatorApp:
         self.sticks: list[dict] = []
         self.usb_checked = 0.0
         self.message = ("", "white")
+        self.last_error = ""  # the newest traceback printed by tick(), so a repeating error prints once
+
+        # camera recovery
+        self.cam_busy = False  # a camera restart is running
+        self.cam_message = ("", "white")
+        self.cam_seen = 0  # camera failures of self.session counted so far
+        self.cam_first = self.cam_last = 0.0  # monotonic times the current failures began and the newest came
+        self.cam_cleared = False  # the failures stopped and camera health lines came back
+        self.stop_sent: float | None = None  # monotonic time SIGINT was sent to stop this session
+        self.stop_began: float | None = None  # monotonic time the app first saw this session stopping
+        self.killed = False  # the app sent SIGKILL to this session's recorder
+        self.recovered: Path | None = None  # session log whose camera failures were already handled
 
         self.footer = tk.Frame(self.root, bg=PANEL, padx=16, pady=12)
         self.footer.pack(fill="x", side="bottom")
@@ -253,6 +418,10 @@ class OperatorApp:
         self.msg_label = tk.Label(self.root, font=self.f_bold, bg=BG, fg="white", wraplength=w - 40,
                                   justify="left")
         self.msg_label.pack(fill="x", side="bottom", padx=16)
+        # Camera recovery messages get their own line, above the USB and start messages.
+        self.cam_label = tk.Label(self.root, font=self.f_bold, bg=BG, fg="white", wraplength=w - 40,
+                                  justify="left")
+        self.cam_label.pack(fill="x", side="bottom", padx=16)
         self.body = tk.Frame(self.root, bg=BG)
         self.body.pack(fill="both", expand=True)
 
@@ -331,6 +500,10 @@ class OperatorApp:
         self.start_btn.pack(fill="x", pady=(0, 10))
         self.why_label = tk.Label(row, text=why, font=self.f_text, bg=BG, fg="white", wraplength=self.w - 40)
         self.why_label.pack(anchor="w")
+        can = self.can_restart_cameras()
+        self.cam_btn = self.big_button(row, "RESTART CAMERAS", BLUE, lambda: self.restart_cameras(auto=False),
+                                       state="normal" if can else "disabled")
+        self.cam_btn.pack(fill="x", pady=(16, 0))
 
     def page_lift(self) -> None:
         self.title("Before you start: will the lift hit anything?")
@@ -410,6 +583,11 @@ class OperatorApp:
         self.live_box = tk.Frame(self.body, bg=BG)
         self.live_box.pack(fill="x", padx=20, pady=12)
         self.live_state = None
+        # Packed under live_box while an episode records (see refresh_rates).
+        self.rates_box = tk.Frame(self.body, bg=PANEL, padx=12, pady=8)
+        self.rate_names: list[str] = []  # the streams in rates_box now, in order
+        self.rate_values: list[tk.Label] = []
+        self.rates_shown = False
 
     def refresh_live_box(self) -> None:
         if self.state == self.live_state:
@@ -430,8 +608,44 @@ class OperatorApp:
                                          "episode starts\nin a few seconds.", font=self.f_title, bg=BG,
                      fg="#9fd0ff", justify="center", wraplength=self.w - 60).pack(fill="x")
         elif self.state == "RECORDING":
-            tk.Label(self.live_box, text="Finished early? Press RIGHT\non the left Glide.\n\n" + GLIDE_HELP,
+            # Two lines, so the problems box and the rates box under it still fit on the screen.
+            tk.Label(self.live_box, text="Left Glide: RIGHT = end the episode early,\nLEFT = redo it, "
+                                         "hold TOP = stop the session.",
                      font=self.f_text, bg=BG, fg="white", justify="left", wraplength=self.w - 60).pack(anchor="w")
+
+    def refresh_rates(self) -> None:
+        """While an episode records, show each stream's records per second in two columns (see rate_text);
+        hide the box otherwise, and for recorders that print no rates lines."""
+        rows = self.session.rate_rows() if self.session is not None and self.state == "RECORDING" else []
+        if not rows:
+            if self.rates_shown:
+                self.rates_box.pack_forget()
+                self.rates_shown = False
+            return
+        names = [name for name, _, _ in rows]
+        if names != self.rate_names:
+            for child in self.rates_box.winfo_children():
+                child.destroy()
+            tk.Label(self.rates_box, text="Records per second", font=self.f_small, bg=PANEL,
+                     fg=GRAY_TEXT).grid(row=0, column=0, columnspan=4, sticky="w")
+            half = (len(rows) + 1) // 2
+            self.rate_values = []
+            for i, name in enumerate(names):
+                row, col = 1 + i % half, 2 * (i // half)
+                tk.Label(self.rates_box, text=name, font=self.f_small, bg=PANEL, fg="white", anchor="w").grid(
+                    row=row, column=col, sticky="w")
+                value = tk.Label(self.rates_box, font=self.f_small_bold, bg=PANEL, anchor="e", width=4)
+                value.grid(row=row, column=col + 1, sticky="e", padx=(4, 12 if col == 0 else 0))
+                self.rate_values.append(value)
+            self.rates_box.columnconfigure(0, weight=1)
+            self.rates_box.columnconfigure(2, weight=1)
+            self.rate_names = names
+        for value, (_, rate, want) in zip(self.rate_values, rows):
+            text, color = rate_text(rate, want)
+            value.configure(text=text, fg=color)
+        if not self.rates_shown:
+            self.rates_box.pack(after=self.live_box, fill="x", padx=20, pady=(0, 12))
+            self.rates_shown = True
 
     def status_panel(self, parent) -> None:
         self.panel = tk.Frame(parent)
@@ -487,9 +701,18 @@ class OperatorApp:
             return False, "A session is running."
         if self.copying:
             return False, "Wait: saving the last session to the USB stick."
+        if self.cam_busy:
+            return False, "Wait: restarting the cameras."
         return True, "Ready (SDK recorder)."
 
     def start(self) -> None:
+        # The SAFETY page's button reflects can_start() when the page was drawn; a camera restart can
+        # begin after that, and a session started during it would find no cameras.
+        ok, why = self.can_start()
+        if not ok:
+            self.message = (why, "#ffd24d")
+            self.show("home")
+            return
         t = self.task
         env = dict(os.environ, NUM=str(self.episodes), EP_S=str(t["episode_s"]), RESET_S=str(t["reset_s"]),
                    TASK=t["text"], PREFIX=f"rivet_{t['id']}", OPERATOR=self.operator or "",
@@ -499,6 +722,7 @@ class OperatorApp:
         self.starting = True
         self.last_session_practice = self.practice
         self.message = ("", "white")
+        self.cam_message = ("", "white")
         self.show("live")
         if self.dry:
             self.after_start(*self.dry.start(env))
@@ -529,6 +753,129 @@ class OperatorApp:
                 os.kill(pid, signal.SIGUSR1)
             except ProcessLookupError:
                 pass  # the recorder exited between the lookup and the signal
+
+    # ---------- cameras ----------
+    def camera_names(self, serials: list[str]) -> str:
+        names = {} if self.dry else robot_names(Path(self.cfg["robot_config"]))[0]
+        return ", ".join(f"{names.get(s, 'camera')} ({s})" for s in serials)
+
+    def can_restart_cameras(self) -> bool:
+        return not (self.cam_busy or self.starting or self.running())
+
+    def restart_cameras(self, auto: bool) -> None:
+        """Restart the camera service in the background, then check that every camera is listed again."""
+        if not self.can_restart_cameras():
+            return
+        self.cam_busy = True
+        first = "The cameras failed, so they are being restarted." if auto else "Restarting the cameras."
+        self.cam_message = (f"{first} Wait about 30 seconds.", "#ffd24d")
+        serials = [] if self.dry else sorted(robot_names(Path(self.cfg["robot_config"]))[0])
+
+        def run() -> None:
+            missing, error = [], ""
+            if self.dry:
+                time.sleep(3)
+            else:
+                try:
+                    missing = restart_camera_service(serials)
+                except RuntimeError as e:
+                    missing, error = serials, str(e)
+            self.root.after(0, self.after_camera_restart, missing, error)
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def after_camera_restart(self, missing: list[str], error: str) -> None:
+        self.cam_busy = False
+        if error:
+            self.cam_message = (f"Could not restart the cameras. Power cycle the Rivet.\n{error[-150:]}", "#ff8080")
+        elif missing:
+            cable = "its cable" if len(missing) == 1 else "their cables"
+            self.cam_message = (f"Cameras restarted, but {self.camera_names(missing)} not found. "
+                                f"Check {cable}, then power cycle the Rivet.", "#ff8080")
+        else:
+            self.cam_message = ("Cameras restarted and all found. You can start a new session.", "#7dff9a")
+
+    def stop_recorder(self) -> None:
+        """Send SIGINT, which makes the recorder save the episode and end the session, as Ctrl+C does."""
+        self.stop_sent = time.monotonic()
+        self.cam_message = ("The cameras stopped. Stopping the session to restart them...", "#ffd24d")
+        if self.dry:
+            self.dry.stop.set()
+            return
+        for pid in recorder_pids():
+            try:
+                os.kill(pid, signal.SIGINT)
+            except ProcessLookupError:
+                pass  # the recorder exited between the lookup and the signal
+
+    def kill_recorder(self) -> None:
+        """SIGKILL a recorder that cannot finish stopping, and add a line to the session log saying its last
+        episode's MCAP needs `mcap recover` (status_display.py shows that line as a problem)."""
+        self.killed = True
+        if self.dry:
+            self.dry.kill.set()
+        else:
+            for pid in recorder_pids():
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass  # the recorder exited between the lookup and the signal
+        with self.session.path.open("a") as f:
+            f.write(f"\n[operator_app] {datetime.now():%Y-%m-%d %H:%M:%S} recorder killed: still stopping "
+                    f"{KILL_AFTER_S} s after the stop began, with failed cameras; the last episode's MCAP has "
+                    "no footer and needs mcap recover\n")
+        self.cam_message = ("The session could not finish stopping because of the cameras, so the app "
+                            "ended it.", "#ff8080")
+
+    def watch_cameras(self, running: bool) -> None:
+        """Stop a running session whose camera failures have not cleared after CAMERA_STOP_AFTER_S, kill it
+        if it is still stopping KILL_AFTER_S after the stop began, and restart the cameras once a session
+        with camera failures has ended."""
+        s = self.session
+        if s is None or s.camera_failures == 0:
+            return
+        now = time.monotonic()
+        if s.camera_failures > self.cam_seen:
+            if self.cam_seen == 0 or self.cam_cleared:
+                self.cam_first = now
+            self.cam_seen, self.cam_last, self.cam_cleared = s.camera_failures, now, False
+        if running:
+            # The stop is under way once the app has sent SIGINT, or once the log says the recorder is
+            # stopping (the operator's stop, or the recorder's own camera stall stop).
+            if self.stop_sent is not None or s.state == "STOPPED":
+                if self.stop_began is None:
+                    self.stop_began = now
+                if self.killed or self.cam_cleared:
+                    return
+                if now - self.stop_began >= KILL_AFTER_S:
+                    self.kill_recorder()
+                else:
+                    left = int(KILL_AFTER_S - (now - self.stop_began)) + 1
+                    self.cam_message = (f"The cameras stopped, so the session is stopping. If it has not "
+                                        f"stopped in {left} s, the app ends it.", "#ffd24d")
+                return
+            # Failures clear when they stop coming and frames come back; a camera stack that goes
+            # quiet without frames is still failed.
+            if now - self.cam_last > CAMERA_QUIET_S and s.health_since_failure > 0:
+                self.cam_cleared = True
+                self.cam_message = ("A camera stopped for a moment and came back. The cameras are "
+                                    "restarted after this session.", "#ffd24d")
+            elif now - self.cam_first >= CAMERA_STOP_AFTER_S:
+                self.stop_recorder()
+            else:
+                # A recorder that prints rates lines also stops the session itself, after RECORDER_STALL_S.
+                stop_after = RECORDER_STALL_S if s.rates_seen else CAMERA_STOP_AFTER_S
+                left = int(stop_after - (now - self.cam_first)) + 1
+                if left > 0:
+                    self.cam_message = (f"The cameras stopped. If they don't come back in {left} s, the "
+                                        "session stops and the cameras are restarted.", "#ffd24d")
+                else:
+                    self.cam_message = ("The cameras stopped. Stopping the session to restart them...",
+                                        "#ffd24d")
+            return
+        if s.path != self.recovered and not self.starting:
+            self.recovered = s.path
+            self.restart_cameras(auto=True)
 
     # ---------- USB ----------
     def usb_target(self) -> dict | None:
@@ -584,6 +931,18 @@ class OperatorApp:
 
     # ---------- loop ----------
     def tick(self) -> None:
+        # An error in one update is printed to operator_app.log (once while it repeats), and the next
+        # update still runs, so the screen keeps following the session.
+        try:
+            self.update_screen()
+        except Exception:
+            err = traceback.format_exc()
+            if err != self.last_error:
+                print(err, flush=True)
+                self.last_error = err
+        self.root.after(POLL_MS, self.tick)
+
+    def update_screen(self) -> None:
         running = self.running()
         log = newest_log(self.parent)
         # A log last written before this app started, with no recorder running, belongs to a
@@ -594,9 +953,13 @@ class OperatorApp:
         if log is not None and not running and log.stat().st_mtime < started:
             log = None
         if log is not None and (self.session is None or log != self.session.path):
-            self.session = Session(log, None if self.dry else Path(self.cfg["robot_config"]))
+            self.session = Session(log, self.dry.robot_config if self.dry else Path(self.cfg["robot_config"]))
+            self.cam_seen, self.cam_first, self.cam_last, self.cam_cleared = 0, 0.0, 0.0, False
+            self.stop_sent = self.stop_began = None
+            self.killed = False
         if self.session is not None:
             self.session.update()
+        self.watch_cameras(running)
         state, big, mid, small = describe(self.session, running)
         self.state = state
         if self.session is not None and self.session.practice:
@@ -612,6 +975,7 @@ class OperatorApp:
             self.refresh_problems()
         if self.page == "live":
             self.refresh_live_box()
+            self.refresh_rates()
             if not running and not self.starting:
                 self.show("home")
         if self.page == "home":
@@ -619,6 +983,8 @@ class OperatorApp:
             self.start_btn.configure(state="normal" if ok else "disabled",
                                      bg=COLORS["RECORDING"] if ok else DISABLED)
             self.why_label.configure(text=why)
+            can = self.can_restart_cameras()
+            self.cam_btn.configure(state="normal" if can else "disabled", bg=BLUE if can else DISABLED)
 
         if self.was_running and not running and not self.last_session_practice:
             self.move_to_usb()
@@ -639,13 +1005,18 @@ class OperatorApp:
             self.eject_btn.configure(state="normal" if can_eject else "disabled",
                                      bg=LIGHT if can_eject else DISABLED)
         self.msg_label.configure(text=self.message[0], fg=self.message[1])
-        self.root.after(POLL_MS, self.tick)
+        self.cam_label.configure(text=self.cam_message[0], fg=self.cam_message[1])
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--dry-run", action="store_true", help="fake session for screen tests; no robot, no USB")
+    ap.add_argument("--dry-camera-fault", action="store_true",
+                    help="with --dry-run: the first episode's cameras fail, to test the camera recovery")
+    ap.add_argument("--dry-stop-hangs", action="store_true",
+                    help="with --dry-camera-fault: the stop never finishes, to test the kill")
     ap.add_argument("--size", help="windowed WxH instead of fullscreen, for testing")
     args = ap.parse_args()
     size = tuple(int(v) for v in args.size.split("x")) if args.size else None
-    OperatorApp(DryRun() if args.dry_run else None, size).root.mainloop()
+    dry = DryRun(args.dry_camera_fault, args.dry_stop_hangs) if args.dry_run else None
+    OperatorApp(dry, size).root.mainloop()

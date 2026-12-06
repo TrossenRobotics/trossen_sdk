@@ -5,8 +5,8 @@ It has the same screens, timings, people and tasks as `~/rivet_collection_app`; 
 
 | File | What it does |
 |---|---|
-| `operator_app.py` | The app: HOME, LIFT check, MOVE, WHO, TASK, COUNT, SAFETY, LIVE. Moves finished real sessions to the USB stick. `--dry-run --size 540x960` runs a fake session with no robot |
-| `status_display.py` | Turns the recorder's `[status]` lines into RECORDING, RESET, GET READY, STOPPED and STARTING, and known errors into plain-language problems |
+| `operator_app.py` | The app: HOME, LIFT check, MOVE, WHO, TASK, COUNT, SAFETY, LIVE. Moves finished real sessions to the USB stick, and recovers from camera faults (see below). `--dry-run --size 540x960` runs a fake session with no robot; add `--dry-camera-fault` for a camera that stops, and `--dry-stop-hangs` for a stop that never finishes |
+| `status_display.py` | Turns the recorder's `[status]` lines into RECORDING, RESET, GET READY, STOPPED and STARTING, known errors into plain-language problems, and `[rates]` lines into the records-per-second box |
 | `config.yaml` | People, tasks, timings, folders, the `trossen_rivet` program and its robot config. Reread at every START NEW SESSION |
 | `start_session.sh` | Names the dataset, refuses while any recorder runs, starts `session_run.sh` in tmux session `sdk_session` |
 | `session_run.sh` | Applies the arm tolerances with `~/ali/rivet_scripts/arm_limits.py apply`, logs `tegrastats` and memory, runs `trossen_rivet` |
@@ -25,6 +25,22 @@ The animations in `anim/` are copied on the rig from `~/rivet_collection_app/ani
 | TOP, held 1 s | Saves the episode in progress and ends the session |
 
 The SKIP RESET button on the screen sends `SIGUSR1` to `trossen_rivet`, which ends the reset.
+
+## Camera faults
+
+| When | The app |
+|---|---|
+| A camera fails: a `grab() failed` line, a camera at 0 in 3 `[rates]` lines in a row, or a camera that did not open | Shows the problem and a countdown |
+| A camera has sent no frames for 15 s | Nothing: `trossen_rivet` stops the session itself and saves the episode (`session.camera_stall_timeout` in the robot config) |
+| The failures have lasted 20 s and the recorder is still recording | Sends `SIGINT`, which saves the episode as Ctrl+C does |
+| The recorder is still stopping 30 s after the stop began | Sends `SIGKILL`. With a camera thread stuck in `grab()`, `ZedPushProducer::stop()` never returns. The last episode's MCAP then has no footer: the app adds an `[operator_app] ... recorder killed` line to the session log and shows that the file needs `mcap recover` |
+| The recorder has exited | Runs `sudo -n /usr/bin/systemctl restart nvargus-daemon zed_x_daemon` (rivet-01's sudoers allows exactly this command without a password), then waits up to 40 s for the ZED SDK to list every camera serial in the robot config |
+
+A camera that stops and comes back (no failures for 5 s, and frames arriving again) doesn't stop the session; the cameras are restarted after it. RESTART CAMERAS on HOME runs the same restart by hand while no session runs.
+
+## Records per second
+
+While an episode records, the LIVE page shows each stream's records per second from the recorder's `[rates]` lines: green near the rate the robot config asks for, yellow below 90% of it, red at 0, and `--` before the episode's first line. The expected rate is the camera's `fps`, or the producer's `poll_rate_hz` with the period rounded down to whole milliseconds (120 Hz shows as 125); the base IMU has none. The box stays hidden while the recorder prints no `[rates]` lines.
 
 ## What `trossen_rivet` is given
 
