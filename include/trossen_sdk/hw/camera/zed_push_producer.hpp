@@ -136,6 +136,9 @@ private:
   ///        grab is dropped as a whole, so the two streams stay paired one to one.
   uint64_t unpaired_{0};
 
+  /// @brief Whether the fallback copy in retrieve_color() has been reported yet
+  bool buf_fallback_logged_{false};
+
   /// @brief Device clock of the previous frame, so a change is reported once
   data::DeviceClock last_device_clock_{data::DeviceClock::None};
 

@@ -463,19 +463,30 @@ void ZedPushProducer::push_loop(
 cv::Mat ZedPushProducer::retrieve_color(sl::VIEW view, sl::Mat& buf) {
   // VIEW::{LEFT,RIGHT}_BGR is SDK 5.x: returns U8_C3 (BGR) directly on CPU,
   // avoiding the extra BGRA→BGR conversion that VIEW::LEFT would require.
-  if (camera_->retrieveImage(buf, view, sl::MEM::CPU) != sl::ERROR_CODE::SUCCESS) {
+  // The SDK copies the image straight into a new cv::Mat that the record owns, so the grab
+  // thread does no second full-frame copy before the next grab(). Each record needs its own
+  // buffer because the backend encodes it later, after further grabs.
+  cv::Mat out(metadata_.height, metadata_.width, CV_8UC3);
+  sl::Mat dst(static_cast<size_t>(out.cols), static_cast<size_t>(out.rows), sl::MAT_TYPE::U8_C3,
+              out.ptr<sl::uchar1>(), out.step, sl::MEM::CPU);
+  if (camera_->retrieveImage(dst, view, sl::MEM::CPU, sl::Resolution(out.cols, out.rows)) !=
+      sl::ERROR_CODE::SUCCESS) {
     return {};
   }
-  // Wrap sl::Mat data in a cv::Mat (no copy), then copy out to decouple from
-  // the SDK's internal buffer which is recycled on the next grab().
-  cv::Mat wrap(static_cast<int>(buf.getHeight()), static_cast<int>(buf.getWidth()),
-               CV_8UC3, buf.getPtr<sl::uchar3>(sl::MEM::CPU),
-               buf.getStepBytes(sl::MEM::CPU));
-  cv::Mat out;
-  if (cfg_.color_encoding == "rgb8") {
-    cv::cvtColor(wrap, out, cv::COLOR_BGR2RGB);
-  } else {
+  if (dst.getPtr<sl::uchar1>(sl::MEM::CPU) != out.ptr<sl::uchar1>()) {
+    // The SDK allocated its own buffer instead of filling the one given; copy from it.
+    if (!buf_fallback_logged_) {
+      std::cerr << "[ZedPushProducer] retrieveImage did not write into the record's buffer; "
+                << "copying each frame instead" << std::endl;
+      buf_fallback_logged_ = true;
+    }
+    cv::Mat wrap(static_cast<int>(dst.getHeight()), static_cast<int>(dst.getWidth()), CV_8UC3,
+                 dst.getPtr<sl::uchar3>(sl::MEM::CPU), dst.getStepBytes(sl::MEM::CPU));
     out = wrap.clone();
+  }
+  (void)buf;
+  if (cfg_.color_encoding == "rgb8") {
+    cv::cvtColor(out, out, cv::COLOR_BGR2RGB);
   }
   return out;
 }
