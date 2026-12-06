@@ -64,3 +64,8 @@ target_link_libraries(producer_registry_demo trossen_sdk)
 # Lifecycle callback demo (no hardware required)
 add_executable(callback_demo callback_demo/callback_demo.cpp)
 target_link_libraries(callback_demo trossen_sdk)
+
+# ZED multi-camera recording (cameras only, optional mock arms): a bench check of the
+# camera and video path without the robot
+add_executable(zed_multi_camera zed_multi_camera/zed_multi_camera.cpp)
+target_link_libraries(zed_multi_camera trossen_sdk)

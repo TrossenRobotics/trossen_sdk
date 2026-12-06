@@ -401,10 +401,13 @@ int main(int argc, char** argv) {
   // Register lifecycle callbacks
   // ──────────────────────────────────────────────────────────
 
-  // Count depth-capable cameras once for sanity checks
+  // Count depth-capable cameras once for sanity checks. A stereo camera recording its
+  // right eye ("capture_right") emits a second image stream, so it counts twice.
   int depth_cameras = 0;
+  int camera_streams = 0;
   for (const auto& cam : cfg.hardware.cameras) {
     if (cam.use_depth) ++depth_cameras;
+    camera_streams += cam.extra.value("capture_right", false) ? 2 : 1;
   }
 
   // Every non-camera producer polls at the joint rate: the arms, and also the
@@ -426,7 +429,7 @@ int main(int argc, char** argv) {
       stats.elapsed.count(),
       joint_rate_streams,
       joint_rate_hz,
-      static_cast<int>(cfg.hardware.cameras.size()),
+      camera_streams,
       static_cast<int>(camera_fps),
       5.0,
       depth_cameras
