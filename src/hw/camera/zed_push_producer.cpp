@@ -326,6 +326,13 @@ void ZedPushProducer::push_loop(
   if (trace_dir != nullptr) trace.reserve(80000);
   TraceRow row{};
 
+  // BENCH MEASUREMENT ONLY: TROSSEN_ZED_WOBBLE=N alternates the sensor gain and exposure
+  // between two close values every N frames, so the capture stack writes new sensor settings
+  // over I2C the way auto exposure does when the scene changes.
+  const char* wobble_env = std::getenv("TROSSEN_ZED_WOBBLE");
+  const int wobble_n = wobble_env != nullptr ? std::atoi(wobble_env) : 0;
+  uint64_t wobble_frame = 0;
+
   while (running_.load(std::memory_order_relaxed)) {
     // grab() blocks until a new frame is ready
     row.grab_start = trace_now();
@@ -471,6 +478,12 @@ void ZedPushProducer::push_loop(
       row.frames_dropped = camera_->getFrameDroppedCount();
       row.cpu = sched_getcpu();
       if (trace.size() < trace.capacity()) trace.push_back(row);
+    }
+
+    if (wobble_n > 0 && wobble_frame++ % static_cast<uint64_t>(wobble_n) == 0) {
+      const bool high = (wobble_frame / static_cast<uint64_t>(wobble_n)) % 2 == 1;
+      camera_->setCameraSettings(sl::VIDEO_SETTINGS::GAIN, high ? 42 : 40);
+      camera_->setCameraSettings(sl::VIDEO_SETTINGS::EXPOSURE, high ? 62 : 60);
     }
 
     // Periodic FPS health report
