@@ -63,6 +63,10 @@ add_library(trossen_sdk SHARED
   src/hw/vacuum/lcus_vacuum_component.cpp
   src/hw/vacuum/vacuum_producer.cpp
   src/hw/teleop/teleop_controller.cpp
+  src/hw/teleop/teleop_command_producer.cpp
+  src/hw/host/host_health_producer.cpp
+  src/hw/host/log_producer.cpp
+  src/utils/log_capture.cpp
   src/hw/teleop/teleop_factory.cpp
   src/hw/camera/opencv_camera_component.cpp
   src/hw/camera/opencv_producer.cpp
@@ -401,6 +405,7 @@ set(TROSSEN_PROTO_FILES
   ${TROSSEN_PROTO_PATH}/JointState.proto
   ${TROSSEN_PROTO_PATH}/Odometry2D.proto
   ${TROSSEN_PROTO_PATH}/Imu.proto
+  ${TROSSEN_PROTO_PATH}/Log.proto
   ${TROSSEN_PROTO_PATH}/RobotDescription.proto
   ${TROSSEN_PROTO_PATH}/Timestamp.proto
   ${TROSSEN_PROTO_PATH}/CompressedVideo.proto

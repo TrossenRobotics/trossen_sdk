@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstring>
 #include <iostream>
+#include <map>
 #include <unordered_set>
 
 #ifdef __linux__
@@ -24,6 +25,7 @@
 #include "FrameMeta.pb.h"
 #include "JointState.pb.h"
 #include "Imu.pb.h"
+#include "Log.pb.h"
 #include "Odometry2D.pb.h"
 #include "nlohmann/json.hpp"
 #include "trossen_sdk/data/record.hpp"
@@ -35,6 +37,20 @@
 namespace trossen::io::backends {
 
 REGISTER_BACKEND(TrossenMCAPBackend, "trossen_mcap")
+
+namespace {
+
+/// @brief The bitstream format ("h264" or "h265") this backend encodes a camera stream with.
+/// @param cfg The backend config, whose `video_codec` sets the color codec.
+/// @param depth True for a depth stream, which is always lossless H.265.
+/// @return The format name written to channel and recording metadata.
+const char* recorded_video_format(
+  const trossen::configuration::TrossenMCAPBackendConfig& cfg, bool depth) {
+  return utils::video_codec_format(
+    depth || cfg.color_is_h265() ? utils::VideoCodec::H265 : utils::VideoCodec::H264);
+}
+
+}  // namespace
 
 TrossenMCAPBackend::TrossenMCAPBackend(
   const ProducerMetadataList& producer_metadata)
@@ -213,6 +229,13 @@ bool TrossenMCAPBackend::open() {
     if (stream_info.contains("cameras")) {
       for (auto& [key, val] : stream_info["cameras"].items()) {
         dataset_info["cameras"][key] = val;
+        // The backend chooses the codec; a producer cannot know it.
+        auto& codec = dataset_info["cameras"][key]["codec"];
+        if (cfg_->records_video()) {
+          codec = recorded_video_format(*cfg_, val.value("is_depth_map", false));
+        } else {
+          codec = "raw";
+        }
       }
     }
     // Mobile base flag
@@ -232,6 +255,14 @@ bool TrossenMCAPBackend::open() {
     std::cerr << "Failed to write metadata: " << foxglove::strerror(st) << "\n";
   }
 
+  if (!cfg_->kit.is_null()) {
+    const std::map<std::string, std::string> kit{{"kit", cfg_->kit.dump()}};
+    st = writer_->writeMetadata(trossen_mcap_defs::kKitMetadataName, kit.begin(), kit.end());
+    if (st != foxglove::FoxgloveError::Ok) {
+      std::cerr << "Failed to write the kit record: " << foxglove::strerror(st) << "\n";
+    }
+  }
+
   return true;
 }
 
@@ -248,12 +279,16 @@ void TrossenMCAPBackend::close_resources() {
   for (auto& [stream_id, channel] : imu_channels_) {
     channel.close();
   }
+  for (auto& [stream_id, channel] : log_channels_) {
+    channel.close();
+  }
   for (auto& [name, channel] : image_channels_) {
     channel.close();
   }
   for (auto& [name, channel] : camera_meta_channels_) {
     channel.close();
   }
+  write_log_summary();
   if (writer_) {
     auto st = writer_->close();
     if (st != foxglove::FoxgloveError::Ok) {
@@ -266,6 +301,11 @@ void TrossenMCAPBackend::close_resources() {
   camera_meta_frame_index_.clear();
   odometry_2d_channels_.clear();
   imu_channels_.clear();
+  log_channels_.clear();
+  if (log_file_.is_open()) log_file_.close();
+  log_lines_ = log_warnings_ = log_errors_ = 0;
+  summary_warnings_.clear();
+  summary_errors_.clear();
 
   // Encoders hold per-stream state (reference frames, GOP position), so they
   // must not survive into the next episode: a stream that begins mid-GOP is not
@@ -308,6 +348,7 @@ void TrossenMCAPBackend::discard_episode() {
 
   try {
     std::filesystem::remove(target);
+    std::filesystem::remove(std::filesystem::path(target).replace_extension(".log"));
   } catch (const std::filesystem::filesystem_error& e) {
     std::cerr << "Warning: Failed to remove MCAP file during discard: "
               << e.what() << "\n";
@@ -345,6 +386,11 @@ void TrossenMCAPBackend::write(const data::RecordBase& record) {
     write_imu_record(*imu);
     return;
   }
+
+  if (auto log = dynamic_cast<const data::LogRecord*>(&record)) {
+    write_log_record(*log);
+    return;
+  }
 }
 
 void TrossenMCAPBackend::write_batch(std::span<const data::RecordBase* const> records) {
@@ -366,6 +412,10 @@ void TrossenMCAPBackend::write_batch(std::span<const data::RecordBase* const> re
     }
     if (auto imu = dynamic_cast<const data::ImuRecord*>(r)) {
       write_imu_record(*imu);
+      continue;
+    }
+    if (auto log = dynamic_cast<const data::LogRecord*>(r)) {
+      write_log_record(*log);
       continue;
     }
   }
@@ -424,12 +474,11 @@ foxglove::RawChannel* TrossenMCAPBackend::ensure_image_channel_with_metadata(
   std::map<std::string, std::string> channel_metadata(metadata.begin(), metadata.end());
   if (video) {
     // Recorded in the channel metadata so a reader can tell which codec a
-    // stream carries without decoding a packet to find out. Depth is HEVC
-    // because it needs 12-bit; color is H.264.
+    // stream carries without decoding a packet to find out.
     const auto stream_type = channel_metadata.find("stream_type");
     const bool depth_stream =
         stream_type != channel_metadata.end() && stream_type->second == "depth";
-    channel_metadata["video_format"] = depth_stream ? "h265" : "h264";
+    channel_metadata["video_format"] = recorded_video_format(*cfg_, depth_stream);
   }
 
   // Create channel
@@ -452,8 +501,19 @@ foxglove::RawChannel* TrossenMCAPBackend::ensure_image_channel_with_metadata(
 
 namespace {
 
-/// @brief Copy all three clocks of a record's timestamp into its protobuf form.
-///        The device clock is written only when the producer supplied one, so a reader
+/// @brief Protobuf form of a device clock
+trossen_sdk::DeviceClock to_proto(data::DeviceClock clock) {
+  switch (clock) {
+    case data::DeviceClock::Uptime: return trossen_sdk::DEVICE_CLOCK_UPTIME;
+    case data::DeviceClock::Epoch: return trossen_sdk::DEVICE_CLOCK_EPOCH;
+    case data::DeviceClock::HostMapped: return trossen_sdk::DEVICE_CLOCK_HOST_MAPPED;
+    case data::DeviceClock::None:
+    default: return trossen_sdk::DEVICE_CLOCK_NONE;
+  }
+}
+
+/// @brief Copy every clock of a record's timestamp into its protobuf form.
+///        Each device clock is written only when the producer supplied it, so a reader
 ///        can tell "no device timestamp" from "device timestamp of zero".
 void fill_timestamp(trossen_sdk::Timestamp* out, const data::Timestamp& ts) {
   auto* mono = out->mutable_monotonic();
@@ -464,25 +524,19 @@ void fill_timestamp(trossen_sdk::Timestamp* out, const data::Timestamp& ts) {
   real->set_seconds(ts.realtime.sec);
   real->set_nanos(static_cast<int32_t>(ts.realtime.nsec));
 
-  switch (ts.device_clock) {
-    case data::DeviceClock::Uptime:
-      out->set_device_clock(trossen_sdk::DEVICE_CLOCK_UPTIME);
-      break;
-    case data::DeviceClock::Epoch:
-      out->set_device_clock(trossen_sdk::DEVICE_CLOCK_EPOCH);
-      break;
-    case data::DeviceClock::HostMapped:
-      out->set_device_clock(trossen_sdk::DEVICE_CLOCK_HOST_MAPPED);
-      break;
-    case data::DeviceClock::None:
-    default:
-      out->set_device_clock(trossen_sdk::DEVICE_CLOCK_NONE);
-      return;
+  out->set_device_clock(to_proto(ts.device_clock));
+  if (ts.device_clock != data::DeviceClock::None) {
+    auto* dev = out->mutable_device();
+    dev->set_seconds(ts.device.sec);
+    dev->set_nanos(static_cast<int32_t>(ts.device.nsec));
   }
 
-  auto* dev = out->mutable_device();
-  dev->set_seconds(ts.device.sec);
-  dev->set_nanos(static_cast<int32_t>(ts.device.nsec));
+  out->set_device_raw_clock(to_proto(ts.device_raw_clock));
+  if (ts.device_raw_clock != data::DeviceClock::None) {
+    auto* raw = out->mutable_device_raw();
+    raw->set_seconds(ts.device_raw.sec);
+    raw->set_nanos(static_cast<int32_t>(ts.device_raw.nsec));
+  }
 }
 
 }  // namespace
@@ -558,6 +612,29 @@ void TrossenMCAPBackend::write_jointstate_record(const data::JointStateRecord& j
   for (auto v : js.velocities) out.add_velocities(v);
   out.mutable_efforts()->Reserve(js.efforts.size());
   for (auto v : js.efforts) out.add_efforts(v);
+  for (auto v : js.external_efforts) out.add_external_efforts(v);
+  for (auto v : js.compensation_efforts) out.add_compensation_efforts(v);
+  for (auto v : js.rotor_temperatures) out.add_rotor_temperatures(v);
+  for (auto v : js.driver_temperatures) out.add_driver_temperatures(v);
+  for (auto v : js.normalized_positions) out.add_normalized_positions(v);
+  for (auto v : js.normalized_velocities) out.add_normalized_velocities(v);
+  for (auto v : js.normalized_efforts) out.add_normalized_efforts(v);
+  for (auto v : js.cartesian_positions) out.add_cartesian_positions(v);
+  for (auto v : js.cartesian_velocities) out.add_cartesian_velocities(v);
+  for (auto v : js.cartesian_external_efforts) out.add_cartesian_external_efforts(v);
+  if (js.device_sequence) out.mutable_device_sequence()->set_value(*js.device_sequence);
+  if (js.glide_input) {
+    auto* glide = out.mutable_glide_input();
+    glide->set_button_top(js.glide_input->button_top);
+    glide->set_button_left(js.glide_input->button_left);
+    glide->set_button_bottom(js.glide_input->button_bottom);
+    glide->set_button_right(js.glide_input->button_right);
+    glide->set_joystick_pressed(js.glide_input->joystick_pressed);
+    glide->set_joystick_x(js.glide_input->joystick_x);
+    glide->set_joystick_y(js.glide_input->joystick_y);
+    glide->set_button_led_fault(js.glide_input->button_led_fault);
+    glide->set_command_refused(js.glide_input->command_refused);
+  }
   std::string payload;
   out.SerializeToString(&payload);
 
@@ -626,6 +703,74 @@ void TrossenMCAPBackend::write_odometry_2d_record(const data::Odometry2DRecord& 
   twist->set_angular_z(odom.twist.angular_z);
 
   out.set_lift_velocity(odom.lift_velocity);
+
+  auto set_time = [](google::protobuf::Timestamp* out_time, const data::Timespec& time) {
+    out_time->set_seconds(time.sec);
+    out_time->set_nanos(static_cast<int32_t>(time.nsec));
+  };
+  if (odom.lift_position) out.mutable_lift_position()->set_value(*odom.lift_position);
+  if (odom.lift_time) set_time(out.mutable_lift_time(), *odom.lift_time);
+  if (odom.fused_odometry) {
+    const auto& in = *odom.fused_odometry;
+    auto* fused = out.mutable_fused_odometry();
+    set_time(fused->mutable_time(), in.time);
+    fused->mutable_pose()->set_x(in.pose.x);
+    fused->mutable_pose()->set_y(in.pose.y);
+    fused->mutable_pose()->set_theta(in.pose.theta);
+    fused->mutable_twist()->set_linear_x(in.twist.linear_x);
+    fused->mutable_twist()->set_linear_y(in.twist.linear_y);
+    fused->mutable_twist()->set_angular_z(in.twist.angular_z);
+    fused->set_acceleration_x(in.acceleration_x);
+    fused->set_acceleration_y(in.acceleration_y);
+  }
+  if (odom.wheels) {
+    const auto& in = *odom.wheels;
+    auto* wheels = out.mutable_wheels();
+    set_time(wheels->mutable_time(), in.time);
+    wheels->set_front_left_velocity(in.front_left_velocity);
+    wheels->set_front_left_pivot_angle(in.front_left_pivot_angle);
+    wheels->set_front_right_velocity(in.front_right_velocity);
+    wheels->set_front_right_pivot_angle(in.front_right_pivot_angle);
+    wheels->set_back_velocity(in.back_velocity);
+    wheels->set_back_pivot_angle(in.back_pivot_angle);
+  }
+  if (odom.battery) {
+    const auto& in = *odom.battery;
+    auto* battery = out.mutable_battery();
+    battery->set_voltage(in.voltage);
+    battery->set_current(in.current);
+    battery->set_percent(in.percent);
+    battery->set_temperature(in.temperature);
+    battery->set_charging_state(in.charging_state);
+  }
+  if (odom.radio) {
+    const auto& in = *odom.radio;
+    auto* radio = out.mutable_radio();
+    radio->set_left_stick_x(in.left_stick_x);
+    radio->set_left_stick_y(in.left_stick_y);
+    radio->set_right_stick_x(in.right_stick_x);
+    radio->set_right_stick_y(in.right_stick_y);
+    radio->set_knob_a(in.knob_a);
+    radio->set_knob_b(in.knob_b);
+    radio->set_switch_a(in.switch_a);
+    radio->set_switch_b(in.switch_b);
+    radio->set_switch_c(in.switch_c);
+    radio->set_switch_d(in.switch_d);
+  }
+  if (odom.power_hub) {
+    const auto& in = *odom.power_hub;
+    auto* hub = out.mutable_power_hub();
+    hub->set_connected(in.connected);
+    hub->set_state(in.state);
+    hub->set_flags(in.flags);
+    for (const auto& channel : in.channels) {
+      auto* out_channel = hub->add_channels();
+      out_channel->set_current(channel.current);
+      out_channel->set_temperature(channel.temperature);
+      out_channel->set_state(channel.state);
+      out_channel->set_faults(channel.faults);
+    }
+  }
 
   std::string payload;
   out.SerializeToString(&payload);
@@ -1072,8 +1217,93 @@ void TrossenMCAPBackend::register_schemas_once() {
     "trossen_sdk/io/backends/trossen_mcap/proto/Odometry2D.proto");
   schema_data_imu_ = build_schema_blob(
     "trossen_sdk/io/backends/trossen_mcap/proto/Imu.proto");
+  schema_data_log_ = build_schema_blob(
+    "trossen_sdk/io/backends/trossen_mcap/proto/Log.proto");
   schema_data_frame_meta_ = build_schema_blob(
     "trossen_sdk/io/backends/trossen_mcap/proto/FrameMeta.proto");
+}
+
+foxglove::RawChannel* TrossenMCAPBackend::ensure_log_channel(const std::string& stream_id) {
+  auto it = log_channels_.find(stream_id);
+  if (it != log_channels_.end()) {
+    return &it->second;
+  }
+
+  foxglove::Schema schema;
+  schema.name = "trossen_sdk.msg.Log";
+  schema.encoding = "protobuf";
+  schema.data = reinterpret_cast<const std::byte*>(schema_data_log_.data());
+  schema.data_len = schema_data_log_.size();
+
+  auto channel_result = foxglove::RawChannel::create(
+    trossen_mcap_defs::log_topic(stream_id), "protobuf", schema, context_, std::nullopt);
+  if (!channel_result.has_value()) {
+    std::cerr << "Failed to create log channel for " << stream_id << ": "
+              << foxglove::strerror(channel_result.error()) << "\n";
+    return nullptr;
+  }
+  auto [inserted_it, _] = log_channels_.emplace(stream_id, std::move(channel_result.value()));
+  return &inserted_it->second;
+}
+
+void TrossenMCAPBackend::write_log_record(const data::LogRecord& log) {
+  const char* level = log.level == data::LogLevel::Error     ? "ERROR"
+                      : log.level == data::LogLevel::Warning ? "WARN"
+                                                             : "INFO";
+  const char* stream = log.stream == data::LogStream::Stderr ? "stderr" : "stdout";
+
+  ++log_lines_;
+  if (log.level != data::LogLevel::Info) {
+    const bool error = log.level == data::LogLevel::Error;
+    auto& kept = error ? summary_errors_ : summary_warnings_;
+    ++(error ? log_errors_ : log_warnings_);
+    if (kept.size() < kMaxSummaryLines_) {
+      kept.push_back(std::to_string(log.ts.realtime.to_ns()) + " " + stream + " " + log.text);
+    }
+  }
+
+  if (!log_file_.is_open()) {
+    log_file_.open(std::filesystem::path(path_).replace_extension(".log"), std::ios::app);
+  }
+  if (log_file_) {
+    log_file_ << log.ts.realtime.to_ns() << ' ' << level << ' ' << stream << ' ' << log.text
+              << '\n';
+    log_file_.flush();
+  }
+
+  auto* channel = ensure_log_channel(log.id);
+  if (!channel) {
+    return;
+  }
+  trossen_sdk::msg::Log out;
+  fill_timestamp(out.mutable_ts(), log.ts);
+  out.set_seq(log.seq);
+  out.set_level(static_cast<trossen_sdk::msg::Log::Level>(log.level));
+  out.set_stream(static_cast<trossen_sdk::msg::Log::Stream>(log.stream));
+  out.set_text(log.text);
+  std::string payload;
+  out.SerializeToString(&payload);
+  auto st = channel->log(
+    reinterpret_cast<const std::byte*>(payload.data()), payload.size(), log.ts.realtime.to_ns());
+  if (st == foxglove::FoxgloveError::Ok) {
+    ++stats_.logs_written;
+  }
+}
+
+void TrossenMCAPBackend::write_log_summary() {
+  if (!writer_ || log_lines_ == 0) return;
+  std::map<std::string, std::string> summary;
+  summary["log_file"] = std::filesystem::path(path_).replace_extension(".log").filename().string();
+  summary["lines"] = std::to_string(log_lines_);
+  summary["warnings"] = std::to_string(log_warnings_);
+  summary["errors"] = std::to_string(log_errors_);
+  summary["warning_lines"] = nlohmann::json(summary_warnings_).dump();
+  summary["error_lines"] = nlohmann::json(summary_errors_).dump();
+  auto st = writer_->writeMetadata(
+    trossen_mcap_defs::kLogSummaryMetadataName, summary.begin(), summary.end());
+  if (st != foxglove::FoxgloveError::Ok) {
+    std::cerr << "Failed to write the log summary: " << foxglove::strerror(st) << "\n";
+  }
 }
 
 bool TrossenMCAPBackend::is_depth_topic(const std::string& topic) {

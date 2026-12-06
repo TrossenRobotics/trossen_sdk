@@ -32,7 +32,9 @@ public:
     /// @brief Logical stream identifier (e.g. "arm_left")
     std::string stream_id{"arm"};
 
-    /// @brief Prefer device timestamp if available
+    /// @brief Record the controller's sample time: `ts.device_raw` in microseconds since
+    ///        configuration (Uptime), and `ts.device` on the host realtime clock
+    ///        (HostMapped) when libtrossen_arm has the clock sync.
     bool use_device_time{true};
   };
 
@@ -119,6 +121,9 @@ private:
 
   /// @brief Reusable joint state buffers to avoid reallocation each poll
   std::vector<double> pos_d_, vel_d_, eff_d_;
+
+  /// Whether the arm has a Glide handle, whose inputs each record carries.
+  bool has_glide_handle_{false};
 
   /// @brief Reusable robot output to avoid reallocation each poll
   trossen_arm::RobotOutput robot_output_;

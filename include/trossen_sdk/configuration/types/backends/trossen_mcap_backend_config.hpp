@@ -6,6 +6,12 @@
 #ifndef TROSSEN_SDK__CONFIGURATION__TYPES__BACKENDS__TROSSEN_MCAP_BACKEND_CONFIG_HPP_
 #define TROSSEN_SDK__CONFIGURATION__TYPES__BACKENDS__TROSSEN_MCAP_BACKEND_CONFIG_HPP_
 
+#include <fstream>
+#include <stdexcept>
+#include <string>
+
+#include "nlohmann/json.hpp"
+
 #include "trossen_sdk/configuration/base_config.hpp"
 #include "trossen_sdk/configuration/config_registry.hpp"
 #include "trossen_sdk/configuration/global_config.hpp"
@@ -65,6 +71,13 @@ struct TrossenMCAPBackendConfig : public BaseConfig {
   /// frames are dropped and counted rather than held in memory; a 1920x1200 BGR frame is 6.9 MB.
   int video_queue_frames{TROSSEN_MCAP_DEFAULT_VIDEO_QUEUE_FRAMES};
 
+  /// Path to the robot's kit record JSON (joint units, command mapping, gripper range, cameras);
+  /// empty writes no kit record. A leading "~" expands to the home directory.
+  std::string kit_file{""};
+
+  /// The parsed contents of `kit_file`, written to every recording; null when `kit_file` is empty.
+  nlohmann::json kit;
+
   /// True when camera frames should be stored as compressed video.
   bool records_video() const { return image_encoding == TROSSEN_MCAP_IMAGE_ENCODING_VIDEO; }
 
@@ -106,6 +119,25 @@ struct TrossenMCAPBackendConfig : public BaseConfig {
     if (j.contains("video_encoder")) j.at("video_encoder").get_to(c.video_encoder);
     if (j.contains("video_codec")) j.at("video_codec").get_to(c.video_codec);
     if (j.contains("video_queue_frames")) j.at("video_queue_frames").get_to(c.video_queue_frames);
+    if (j.contains("kit_file")) {
+      std::string raw_kit;
+      j.at("kit_file").get_to(raw_kit);
+      if (!raw_kit.empty()) {
+        c.kit_file = trossen::io::backends::expand_user(raw_kit).string();
+        std::ifstream in(c.kit_file);
+        if (!in) {
+          throw std::invalid_argument(
+            "trossen_mcap_backend 'kit_file': cannot open '" + c.kit_file +
+            "'; point it at the robot's kit JSON");
+        }
+        c.kit = nlohmann::json::parse(in, nullptr, /*allow_exceptions=*/false);
+        if (!c.kit.is_object()) {
+          throw std::invalid_argument(
+            "trossen_mcap_backend 'kit_file': '" + c.kit_file +
+            "' is not a JSON object; fix the file");
+        }
+      }
+    }
 
     return c;
   }

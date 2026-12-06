@@ -7,6 +7,7 @@
 #define TROSSEN_SDK__HW__ARM__TROSSEN_ARM_COMPONENT_HPP_
 
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -14,6 +15,7 @@
 #include "libtrossen_arm/trossen_arm.hpp"
 
 #include "trossen_sdk/hw/hardware_component.hpp"
+#include "trossen_sdk/hw/teleop/command_source.hpp"
 #include "trossen_sdk/hw/teleop/teleop_capable.hpp"
 #include "trossen_sdk/utils/one_euro_filter.hpp"
 
@@ -29,7 +31,8 @@ namespace trossen::hw::arm {
  * class. The controller selects the active space via `as_space_io()`.
  */
 class TrossenArmComponent : public HardwareComponent,
-                            public teleop::TeleopCapable {
+                            public teleop::TeleopCapable,
+                            public teleop::CommandSource {
 public:
   /**
    * @brief Constructor
@@ -115,6 +118,13 @@ public:
    */
   std::shared_ptr<trossen_arm::TrossenArmDriver> get_hardware() { return driver_; }
 
+  /**
+   * @brief Get the arm model this component was configured with
+   *
+   * @return Arm model
+   */
+  trossen_arm::Model get_model() const { return model_; }
+
   // ── TeleopCapable: space-view accessor ───────────────────────────────────
   // Returns the adapter view for the requested space. Extend the switch to
   // add a new space.
@@ -134,6 +144,13 @@ public:
   void prepare_for_teleop() override;
   void end_teleop() override;
   void stage() override;
+
+  // ── CommandSource ────────────────────────────────────────────────────────
+  /// @brief The last joint-space teleop command sent to the driver, after the
+  ///        command clamp and the smoothing filter; positions in rad, gripper in m
+  teleop::SentCommand sent_command() const override;
+  /// @brief "joint_0" to "joint_<n-1>", matching the arm's joint state stream
+  std::vector<std::string> command_names() const override;
 
 private:
   // Space-specific IO helpers. Called by the nested adapter views.
@@ -207,6 +224,7 @@ private:
 
   std::shared_ptr<trossen_arm::TrossenArmDriver> driver_;
   std::string model_str_;
+  trossen_arm::Model model_{};
   std::string end_effector_str_;
   std::string ip_address_;
 
@@ -300,6 +318,11 @@ private:
   /// tick of a new session compute a derivative against a pose from minutes ago,
   /// spiking the adaptive cutoff exactly when the arm is nearest the operator.
   utils::VecOneEuroFilter cmd_filt_;
+
+  /// Guards sent_command_: the teleop thread writes it, a producer thread reads it.
+  mutable std::mutex sent_command_mutex_;
+  /// Last joint-space command handed to the driver.
+  teleop::SentCommand sent_command_;
 };
 
 }  // namespace trossen::hw::arm

@@ -10,11 +10,59 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <vector>
+#include <iterator>
 
 #include "trossen_sdk/hw/camera/zed_camera_component.hpp"
 #include "trossen_sdk/hw/hardware_registry.hpp"
 
 namespace trossen::hw::camera {
+
+namespace {
+
+/// @brief One eye's intrinsics: focal lengths and principal point in pixels, the
+///        distortion coefficients, fields of view in degrees, and the image size
+nlohmann::ordered_json intrinsics_json(const sl::CameraParameters& eye) {
+  return {
+    {"fx", eye.fx}, {"fy", eye.fy}, {"cx", eye.cx}, {"cy", eye.cy},
+    {"distortion", std::vector<double>(std::begin(eye.disto), std::end(eye.disto))},
+    {"h_fov_deg", eye.h_fov}, {"v_fov_deg", eye.v_fov}, {"d_fov_deg", eye.d_fov},
+    {"focal_length_mm", eye.focal_length_metric},
+    {"width", eye.image_size.width}, {"height", eye.image_size.height}};
+}
+
+/// @brief A rigid transform: translation in mm, rotation as a quaternion (x, y, z, w)
+nlohmann::ordered_json transform_json(const sl::Transform& transform) {
+  const sl::Translation t = transform.getTranslation();
+  const sl::Orientation q = transform.getOrientation();
+  return {
+    {"translation_mm", {t.x, t.y, t.z}},
+    {"rotation_xyzw", {q.x, q.y, q.z, q.w}}};
+}
+
+/// @brief A calibration set: both eyes, the right-from-left transform and the baseline
+nlohmann::ordered_json stereo_json(const sl::CalibrationParameters& calibration) {
+  sl::CalibrationParameters copy = calibration;
+  return {
+    {"left", intrinsics_json(calibration.left_cam)},
+    {"right", intrinsics_json(calibration.right_cam)},
+    {"stereo_transform", transform_json(calibration.stereo_transform)},
+    {"baseline_mm", copy.getCameraBaseline()}};
+}
+
+/// @brief Everything the camera reports about its calibration
+nlohmann::ordered_json calibration_json(const sl::CameraInformation& info) {
+  return {
+    {"source", "zed_factory"},
+    {"model", std::string(sl::toString(info.camera_model).c_str())},
+    {"camera_firmware_version", info.camera_configuration.firmware_version},
+    {"sensors_firmware_version", info.sensors_configuration.firmware_version},
+    {"rectified", stereo_json(info.camera_configuration.calibration_parameters)},
+    {"raw", stereo_json(info.camera_configuration.calibration_parameters_raw)},
+    {"camera_imu_transform", transform_json(info.sensors_configuration.camera_imu_transform)}};
+}
+
+}  // namespace
 
 // ─────────────────────────────────────────────────────────────
 // Helpers: string → enum with deprecation warnings
@@ -134,6 +182,7 @@ void ZedCameraComponent::configure(const nlohmann::json& config) {
   width_ = static_cast<int>(cam_info.camera_configuration.resolution.width);
   height_ = static_cast<int>(cam_info.camera_configuration.resolution.height);
   fps_ = static_cast<int>(cam_info.camera_configuration.fps);
+  calibration_ = calibration_json(cam_info);
 
   std::cout << "[ZedCameraComponent] " << get_identifier() << " opened: "
             << width_ << "x" << height_ << " @ " << fps_ << " FPS"

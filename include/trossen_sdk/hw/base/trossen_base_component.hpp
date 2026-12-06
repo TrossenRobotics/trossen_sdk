@@ -11,12 +11,14 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "trossen_base/trossen_base.hpp"
 #include "trossen_sdk/hw/hardware_component.hpp"
+#include "trossen_sdk/hw/teleop/command_source.hpp"
 #include "trossen_sdk/hw/teleop/teleop_capable.hpp"
 
 namespace trossen::hw::base {
@@ -84,16 +86,33 @@ namespace trossen::hw::base {
  * That one detects a leader that stopped answering and needs the host to react;
  * this one is local, needs nobody, and holds whatever else fails.
  *
+ * ### Lift control
+ *
+ * `"lift_control": "velocity"` (the default) sends the lift axis to the base as a
+ * velocity. `"lift_control": "position"` treats it as the rate a lift position
+ * goal moves at: each write adds `lift * dt` to the goal, clamps it to
+ * [`lift_position_min`, `lift_position_max`] (m above the bottom soft bound, both
+ * required in this mode) and sends the goal at `max_lift_mps`. The goal starts at
+ * the lift's position when configured, or at `lift_staged_position` after stage().
+ *
+ * `lift_staged_position` (m, optional) is where stage() moves the lift.
+ * `reset_odometry_on_episode` (default false) zeros the odometry before every
+ * episode. `use_lidar` (default false) turns on the lidar and its fused odometry.
+ *
  * Expected JSON:
  * @code
  * { "id": "rivet_base", "type": "trossen_base",
  *   "max_linear_mps": 0.6, "max_angular_rps": 1.2,
  *   "max_lift_mps": 0.05, "ready_timeout_s": 60.0,
- *   "home_on_configure": true, "command_timeout_ms": 500.0 }
+ *   "home_on_configure": true, "command_timeout_ms": 500.0,
+ *   "lift_control": "position", "lift_position_min": 0.0,
+ *   "lift_position_max": 0.86, "lift_staged_position": 0.5,
+ *   "reset_odometry_on_episode": true, "use_lidar": true }
  * @endcode
  */
 class TrossenBaseComponent : public HardwareComponent,
-                             public teleop::BaseSpaceTeleop {
+                             public teleop::BaseSpaceTeleop,
+                             public teleop::CommandSource {
 public:
   explicit TrossenBaseComponent(std::string identifier)
     : HardwareComponent(identifier) {}
@@ -162,6 +181,14 @@ public:
   /// commanded velocity.
   std::vector<float> last_command() const;
 
+  // ── teleop::CommandSource ────────────────────────────────────────────────
+
+  /// @brief The last velocity sent to the driver, as last_command(), with the host
+  ///        time it was sent; in SentCommand::velocities, `base_axis` order
+  teleop::SentCommand sent_command() const override;
+  /// @brief "linear", "angular", "lift", "lateral": m/s, rad/s, lift units/s, m/s
+  std::vector<std::string> command_names() const override;
+
   // ── teleop::BaseSpaceTeleop ──────────────────────────────────────────────
 
   /// Returns the last commanded velocity as a full `kMaxSize` vector. This is a
@@ -180,6 +207,34 @@ public:
 
   /// Command zero translation, rotation, and lift. Idempotent.
   void end_teleop() override;
+
+  /**
+   * @brief Move the lift to `lift_staged_position` and wait until it is within
+   *        5 mm of it. No-op when no staged position is configured.
+   *
+   * @throws std::runtime_error if the lift does not arrive within 30 s.
+   */
+  void stage() override;
+
+  /**
+   * @brief Why the base stopped taking commands, latched the first time it refused
+   *        one (e-stop, critical fault, radio control, unhomed lift), with the faults
+   *        the base reports; empty until then.
+   */
+  std::string session_fault() const override;
+
+  // ── HardwareComponent episode hooks ──────────────────────────────────────
+
+  /// @brief True when `reset_odometry_on_episode` is set
+  bool is_episode_lifecycle_enabled() const override { return reset_odometry_on_episode_; }
+
+  /**
+   * @brief Zero the odometry and wait until it reads zero (within 1 mm and
+   *        1 mrad).
+   *
+   * @throws std::runtime_error if the odometry does not read zero within 1 s.
+   */
+  void on_pre_episode() override;
 
 private:
   /// Enforces command freshness once per tick until `update_running_` clears.
@@ -217,6 +272,8 @@ private:
   /// the producer's polling thread reads.
   mutable std::mutex command_mutex_;
   std::array<float, teleop::base_axis::kMaxSize> last_command_{};
+  /// Host clocks when last_command_ was last set; guarded by command_mutex_.
+  data::Timestamp last_command_ts_{};
 
   /// One-shot so an e-stop held down does not log at the teleop rate.
   std::atomic<bool> estop_reported_{false};
@@ -224,6 +281,14 @@ private:
   /// Set while the driver is refusing commands, so the refusal is logged once
   /// and the next accepted command is logged as a recovery.
   std::atomic<bool> send_refused_{false};
+
+  /// Record the first refusal as the session fault; later calls keep the first.
+  /// @param refusal Why the base refused the command
+  void latch_session_fault(const std::string& refusal);
+
+  /// The first refusal and the base's faults at that moment; guarded by fault_mutex_.
+  std::string session_fault_;
+  mutable std::mutex fault_mutex_;
 
   /// steady_clock nanoseconds at the last accepted write(). Zero means the
   /// watchdog is UNARMED — no command has ever arrived, so none can be late.
@@ -256,6 +321,29 @@ private:
   /// parameter, which the firmware clamps lift commands to.
   float max_lift_mps_{0.05f};
   double ready_timeout_s_{60.0};
+
+  /// How the lift axis of a command is sent to the base.
+  enum class LiftControl { kVelocity, kPosition };
+  LiftControl lift_control_{LiftControl::kVelocity};
+
+  /// Lift position goal range in position mode, m above the bottom soft bound.
+  float lift_position_min_{0.0f};
+  float lift_position_max_{0.0f};
+
+  /// Where stage() moves the lift, m above the bottom soft bound.
+  std::optional<float> lift_staged_position_;
+
+  /// Lift position goal in position mode, m; guarded by command_mutex_.
+  float lift_goal_{0.0f};
+  /// steady_clock nanoseconds when lift_goal_ last moved, 0 before the first
+  /// accepted command; guarded by command_mutex_.
+  std::int64_t lift_goal_ns_{0};
+
+  /// Whether on_pre_episode() zeros the odometry.
+  bool reset_odometry_on_episode_{false};
+
+  /// Whether the driver runs the lidar and its fused odometry.
+  bool use_lidar_{false};
 
   /// Whether configure() re-zeros the swerve modules. Defaults to true so an
   /// existing config behaves exactly as it did before this knob existed; see

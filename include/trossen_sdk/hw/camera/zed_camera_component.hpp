@@ -80,6 +80,15 @@ public:
   /// @brief Get negotiated frame height (after open)
   int get_height() const { return height_; }
 
+  /**
+   * @brief Get the camera's factory calibration, read when it opened
+   *
+   * @return JSON with the model, firmware versions, rectified and raw intrinsics of
+   *         both eyes, the right-from-left stereo transform and the IMU-to-left-camera
+   *         transform; translations in mm, rotations as quaternions (x, y, z, w)
+   */
+  const nlohmann::ordered_json& get_calibration() const { return calibration_; }
+
   /// @brief Get negotiated frame rate
   int get_fps() const { return fps_; }
 
@@ -110,6 +119,7 @@ private:
   bool use_depth_{false};
   bool capture_right_{false};
   std::string depth_mode_str_{"NONE"};
+  nlohmann::ordered_json calibration_;
 };
 
 }  // namespace trossen::hw::camera

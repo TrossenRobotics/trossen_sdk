@@ -13,6 +13,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "trossen_sdk/hw/hardware_registry.hpp"
@@ -48,6 +49,32 @@ float positive_limit(const nlohmann::json& config, const char* key, float fallba
     throw std::runtime_error(
       "TrossenBaseComponent '" + component_id + "': '" + key +
       "' must be a positive, finite number, got " + std::to_string(value));
+  }
+  return value;
+}
+
+/// The lift counts as at its staged position within this distance, m.
+constexpr double kLiftPositionTolerance = 0.005;
+/// Longest stage() waits for the lift, s.
+constexpr double kLiftStagingTimeoutS = 30.0;
+/// The odometry counts as zeroed within this, m and rad.
+constexpr double kOdometryResetTolerance = 0.001;
+/// Longest on_pre_episode() waits for the odometry to read zero, s.
+constexpr double kOdometryResetTimeoutS = 1.0;
+/// Longest step one command moves the lift goal for, s. A gap between commands
+/// (teleop paused, the base refusing) must not turn into a jump.
+constexpr double kMaxLiftStepS = 0.1;
+/// How often the staging and odometry waits poll the driver.
+constexpr std::chrono::milliseconds kWaitPoll{10};
+
+/// Read a lift position, m, that must be finite and not negative.
+float lift_position(const nlohmann::json& config, const char* key,
+                    const std::string& component_id) {
+  const auto value = config.at(key).get<float>();
+  if (!std::isfinite(value) || value < 0.0f) {
+    throw std::invalid_argument(
+      "TrossenBaseComponent '" + component_id + "': '" + key + "' must be a "
+      "finite height in m above the bottom soft bound, got " + std::to_string(value));
   }
   return value;
 }
@@ -99,11 +126,45 @@ void TrossenBaseComponent::configure(const nlohmann::json& config) {
   // must stay on for anything that then MOVES the base.
   home_on_configure_ = config.value("home_on_configure", home_on_configure_);
 
-  // The lidar stays off: nothing in the SDK reads lidar or fused odometry, and
-  // enabling it would make an unplugged lidar fail the whole bring-up.
+  const auto lift_control = config.value("lift_control", std::string("velocity"));
+  if (lift_control == "velocity") {
+    lift_control_ = LiftControl::kVelocity;
+  } else if (lift_control == "position") {
+    lift_control_ = LiftControl::kPosition;
+    if (!config.contains("lift_position_min") || !config.contains("lift_position_max")) {
+      throw std::invalid_argument(
+        "TrossenBaseComponent '" + id + "': lift_control 'position' needs "
+        "'lift_position_min' and 'lift_position_max' (m above the bottom soft bound)");
+    }
+    lift_position_min_ = lift_position(config, "lift_position_min", id);
+    lift_position_max_ = lift_position(config, "lift_position_max", id);
+    if (lift_position_min_ >= lift_position_max_) {
+      throw std::invalid_argument(
+        "TrossenBaseComponent '" + id + "': 'lift_position_min' must be below "
+        "'lift_position_max'");
+    }
+  } else {
+    throw std::invalid_argument(
+      "TrossenBaseComponent '" + id + "': unknown lift_control '" + lift_control +
+      "'; use 'velocity' or 'position'");
+  }
+  if (config.contains("lift_staged_position")) {
+    lift_staged_position_ = lift_position(config, "lift_staged_position", id);
+    if (lift_control_ == LiftControl::kPosition &&
+        (*lift_staged_position_ < lift_position_min_ ||
+         *lift_staged_position_ > lift_position_max_)) {
+      throw std::invalid_argument(
+        "TrossenBaseComponent '" + id + "': 'lift_staged_position' must be within "
+        "'lift_position_min' and 'lift_position_max'");
+    }
+  }
+  reset_odometry_on_episode_ =
+    config.value("reset_odometry_on_episode", reset_odometry_on_episode_);
+  use_lidar_ = config.value("use_lidar", use_lidar_);
+
   driver_ = std::make_shared<trossen_base::TrossenBase>();
   try {
-    driver_->configure(/*use_lidar=*/false, /*clear_faults=*/false, ready_timeout_s_);
+    driver_->configure(use_lidar_, /*clear_faults=*/false, ready_timeout_s_);
   } catch (const std::exception& e) {
     driver_.reset();
     throw std::runtime_error(
@@ -129,6 +190,12 @@ void TrossenBaseComponent::configure(const nlohmann::json& config) {
       "TrossenBaseComponent '" + id + "': 'max_lift_mps' must not exceed the "
       "base's lift velocity maximum of " + std::to_string(lift_max) +
       " m/s, got " + std::to_string(max_lift_mps_));
+  }
+
+  // The lift goal starts where the lift is, so the first command holds it there.
+  if (lift_control_ == LiftControl::kPosition) {
+    lift_goal_ = std::clamp(static_cast<float>(driver_->get_lift_state().position),
+                            lift_position_min_, lift_position_max_);
   }
 
   // Start from a known standstill rather than inheriting whatever the previous
@@ -254,19 +321,32 @@ void TrossenBaseComponent::send(float linear, float angular, float lift, float l
     try {
       // set_velocities takes [x, y, yaw]: forward, lateral, yaw.
       driver_->set_velocities({linear, lateral, angular});
-      driver_->set_lift_velocity(lift);
+      if (lift_control_ == LiftControl::kPosition) {
+        const auto t = now_ns();
+        const double dt = lift_goal_ns_ == 0 ? 0.0 :
+          std::min(static_cast<double>(t - lift_goal_ns_) / 1e9, kMaxLiftStepS);
+        lift_goal_ns_ = t;
+        lift_goal_ = std::clamp(lift_goal_ + static_cast<float>(lift * dt),
+                                lift_position_min_, lift_position_max_);
+        driver_->set_lift_position(lift_goal_, max_lift_mps_);
+      } else {
+        driver_->set_lift_velocity(lift);
+      }
     } catch (const std::exception& e) {
       refusal = e.what();
     }
   }
 
   if (!refusal.empty()) {
+    lift_goal_ns_ = 0;
+    latch_session_fault(refusal);
     if (!send_refused_.exchange(true, std::memory_order_relaxed)) {
       std::cerr << "TrossenBaseComponent '" << get_identifier()
                 << "': base is not taking commands (" << refusal
                 << "), recording zero until it does" << std::endl;
     }
     last_command_.fill(0.0f);
+    last_command_ts_ = data::make_timestamp_now();
     return;
   }
   if (send_refused_.exchange(false, std::memory_order_relaxed)) {
@@ -278,6 +358,7 @@ void TrossenBaseComponent::send(float linear, float angular, float lift, float l
   last_command_[ba::kAngular] = angular;
   last_command_[ba::kLift]    = lift;
   last_command_[ba::kLateral] = lateral;
+  last_command_ts_ = data::make_timestamp_now();
 }
 
 void TrossenBaseComponent::write(const std::vector<float>& cmd) {
@@ -311,8 +392,10 @@ void TrossenBaseComponent::write(const std::vector<float>& cmd) {
                 << "': base is e-stopped, recording zero velocity until it is "
                 << "released" << std::endl;
     }
+    latch_session_fault("the base is e-stopped");
     std::lock_guard<std::mutex> lock(command_mutex_);
     last_command_.fill(0.0f);
+    last_command_ts_ = data::make_timestamp_now();
     return;
   }
   estop_reported_.store(false, std::memory_order_relaxed);
@@ -326,11 +409,93 @@ void TrossenBaseComponent::write(const std::vector<float>& cmd) {
 void TrossenBaseComponent::end_teleop() {
   if (!driver_) return;
   send(0.0f, 0.0f, 0.0f, 0.0f);
+  {
+    std::lock_guard<std::mutex> lock(command_mutex_);
+    lift_goal_ns_ = 0;
+  }
   // Disarm the freshness watchdog. Teleop ending is not a lost link, and a
   // watchdog left armed would announce one half a second after every clean
   // stop — the fastest way to teach an operator to ignore the warning that
   // matters. It re-arms on the next write().
   disarm_command_watchdog();
+}
+
+void TrossenBaseComponent::latch_session_fault(const std::string& refusal) {
+  std::lock_guard<std::mutex> lock(fault_mutex_);
+  if (!session_fault_.empty()) return;
+  std::string faults;
+  try {
+    for (const auto& fault : driver_->get_faults()) {
+      faults += (faults.empty() ? "" : "; ") + fault.device + ": " + fault.description +
+                (fault.critical ? " (critical)" : "");
+    }
+  } catch (const std::exception& e) {
+    faults = std::string("faults unreadable: ") + e.what();
+  }
+  session_fault_ = refusal + (faults.empty() ? "" : " [" + faults + "]") +
+                   "; check the e-stop and bumper, then power cycle the Rivet if the "
+                   "fault stays";
+  std::cerr << "TrossenBaseComponent '" << get_identifier() << "': " << session_fault_
+            << std::endl;
+}
+
+std::string TrossenBaseComponent::session_fault() const {
+  std::lock_guard<std::mutex> lock(fault_mutex_);
+  return session_fault_;
+}
+
+void TrossenBaseComponent::stage() {
+  if (!driver_ || !lift_staged_position_) return;
+  const auto& id = get_identifier();
+  const double target = *lift_staged_position_;
+  std::cout << "  [stage] " << id << ": moving the lift to " << target << " m"
+            << std::endl;
+  {
+    std::lock_guard<std::mutex> lock(command_mutex_);
+    driver_->set_lift_position(target, max_lift_mps_);
+  }
+  const auto deadline = std::chrono::steady_clock::now() +
+    std::chrono::duration<double>(kLiftStagingTimeoutS);
+  double position = driver_->get_lift_state().position;
+  while (std::abs(position - target) > kLiftPositionTolerance) {
+    if (std::chrono::steady_clock::now() > deadline) {
+      throw std::runtime_error(
+        "TrossenBaseComponent '" + id + "': lift did not reach its staged position " +
+        std::to_string(target) + " m within " + std::to_string(kLiftStagingTimeoutS) +
+        " s (at " + std::to_string(position) + " m); check that nothing blocks it "
+        "and that the base is not e-stopped");
+    }
+    std::this_thread::sleep_for(kWaitPoll);
+    position = driver_->get_lift_state().position;
+  }
+  std::lock_guard<std::mutex> lock(command_mutex_);
+  lift_goal_ = static_cast<float>(target);
+  lift_goal_ns_ = 0;
+}
+
+void TrossenBaseComponent::on_pre_episode() {
+  if (!driver_ || !reset_odometry_on_episode_) return;
+  // Teleop is paused around this hook, so the silence is not a lost link.
+  disarm_command_watchdog();
+  driver_->reset_odometry();
+  const auto deadline = std::chrono::steady_clock::now() +
+    std::chrono::duration<double>(kOdometryResetTimeoutS);
+  auto position = driver_->get_odometry().position;
+  auto zeroed = [&position]() {
+    return std::all_of(position.begin(), position.end(),
+                       [](double p) { return std::abs(p) <= kOdometryResetTolerance; });
+  };
+  while (!zeroed()) {
+    if (std::chrono::steady_clock::now() > deadline) {
+      throw std::runtime_error(
+        "TrossenBaseComponent '" + get_identifier() + "': odometry did not reset "
+        "within " + std::to_string(kOdometryResetTimeoutS) + " s (x, y, yaw = " +
+        std::to_string(position[0]) + ", " + std::to_string(position[1]) + ", " +
+        std::to_string(position[2]) + "); start the session again");
+    }
+    std::this_thread::sleep_for(kWaitPoll);
+    position = driver_->get_odometry().position;
+  }
 }
 
 std::vector<float> TrossenBaseComponent::last_command() const {
@@ -339,6 +504,22 @@ std::vector<float> TrossenBaseComponent::last_command() const {
 }
 
 std::vector<float> TrossenBaseComponent::read() { return last_command(); }
+
+teleop::SentCommand TrossenBaseComponent::sent_command() const {
+  std::lock_guard<std::mutex> lock(command_mutex_);
+  teleop::SentCommand command;
+  command.ts = last_command_ts_;
+  if (lift_control_ == LiftControl::kPosition) command.positions = {lift_goal_};
+  command.velocities.assign(last_command_.begin(), last_command_.end());
+  return command;
+}
+
+std::vector<std::string> TrossenBaseComponent::command_names() const {
+  if (lift_control_ == LiftControl::kPosition) {
+    return {"lift_position", "linear", "angular", "lift", "lateral"};
+  }
+  return {"linear", "angular", "lift", "lateral"};
+}
 
 nlohmann::json TrossenBaseComponent::get_info() const {
   nlohmann::json info = nlohmann::json::object();
@@ -352,6 +533,14 @@ nlohmann::json TrossenBaseComponent::get_info() const {
   // skipped homing" are the same bug seen from two ends, and this is the only
   // place to find out afterwards which one you have.
   info["home_on_configure"] = home_on_configure_;
+  info["lift_control"] = lift_control_ == LiftControl::kPosition ? "position" : "velocity";
+  if (lift_control_ == LiftControl::kPosition) {
+    info["lift_position_min"] = lift_position_min_;
+    info["lift_position_max"] = lift_position_max_;
+  }
+  if (lift_staged_position_) info["lift_staged_position"] = *lift_staged_position_;
+  info["reset_odometry_on_episode"] = reset_odometry_on_episode_;
+  info["use_lidar"] = use_lidar_;
   info["connected"] = static_cast<bool>(driver_);
   if (driver_) {
     info["ready"]      = driver_->is_configured();

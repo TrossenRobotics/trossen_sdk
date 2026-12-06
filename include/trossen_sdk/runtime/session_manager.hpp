@@ -660,6 +660,13 @@ private:
    * @return Deduplicated, lifecycle-enabled components backing the producers
    */
   std::vector<std::shared_ptr<hw::HardwareComponent>> collect_lifecycle_components_() const;
+
+  /// @brief True once a recorded component reports a session_fault(); prints the first
+  /// fault found, once.
+  bool hardware_faulted_();
+
+  /// @brief Set once hardware_faulted_() has reported a fault.
+  std::atomic<bool> hardware_fault_reported_{false};
   // ── Session-control internals ──────────────────────────────────────────
 
   /// @brief Recording-loop phase used to resolve state-dependent events.
@@ -687,8 +694,8 @@ private:
 
   /// @brief Discard the in-flight episode, if any, and return `kStop`.
   ///
-  /// Used on every session-control stop path. Not used for Ctrl+C, which
-  /// keeps its existing save-the-partial behaviour.
+  /// Used when the session-control source disconnects. An operator stop and
+  /// Ctrl+C keep the partial episode instead.
   UserAction stop_discarding_partial();
 
   /// @brief Mutex + condvar for the event channel. Replaces the prior

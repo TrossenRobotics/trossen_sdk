@@ -33,6 +33,15 @@ inline constexpr char kOdometry2DTopicSuffix[] = "/odom/state";
 /// @brief Suffix a stream id carries when the topic holds its IMU samples.
 inline constexpr char kImuTopicSuffix[] = "/imu";
 
+/// @brief Topic suffix for captured log lines
+inline constexpr char kLogTopicSuffix[] = "/log";
+
+/// @brief Name of the MCAP metadata record holding the robot's kit record JSON, key "kit"
+inline constexpr char kKitMetadataName[] = "trossen_sdk_kit";
+
+/// @brief Name of the MCAP metadata record that summarizes an episode's warnings and errors
+inline constexpr char kLogSummaryMetadataName[] = "trossen_sdk_log_summary";
+
 /// @brief Substring marking a stream id as a teleoperation leader arm.
 inline constexpr char kLeaderStreamToken[] = "leader";
 
@@ -93,6 +102,16 @@ inline std::string odometry_2d_topic(const std::string& stream_id) {
  */
 inline std::string imu_topic(const std::string& stream_id) {
   return stream_id + kImuTopicSuffix;
+}
+
+/**
+ * @brief Get topic name for a captured log stream
+ *
+ * @param stream_id Stream identifier (e.g., "session")
+ * @return Topic name for the log stream
+ */
+inline std::string log_topic(const std::string& stream_id) {
+  return stream_id + kLogTopicSuffix;
 }
 
 }  // namespace trossen::trossen_mcap_defs

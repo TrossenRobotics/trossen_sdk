@@ -141,6 +141,7 @@ void TrossenArmComponent::configure(const nlohmann::json& config) {
   }
   model_str_ = config.at("model").get<std::string>();
   const trossen_arm::Model model = resolve_model(model_str_);
+  model_ = model;
 
   // Parse end effector
   if (!config.contains("end_effector")) {
@@ -438,7 +439,25 @@ void TrossenArmComponent::write_joint(const std::vector<float>& cmd) {
   if (smoothing_enabled_) {
     cmd_filt_.filter(pos_d, now_seconds());
   }
+  const data::Timestamp sent_ts = data::make_timestamp_now();
   command_positions(pos_d, write_moving_time_s_, false);
+  std::lock_guard<std::mutex> lock(sent_command_mutex_);
+  sent_command_.ts = sent_ts;
+  // A gripperless follower sends only the arm joints (see command_positions()).
+  sent_command_.positions.assign(pos_d.begin(), has_gripper_ ? pos_d.end() : pos_d.end() - 1);
+}
+
+teleop::SentCommand TrossenArmComponent::sent_command() const {
+  std::lock_guard<std::mutex> lock(sent_command_mutex_);
+  return sent_command_;
+}
+
+std::vector<std::string> TrossenArmComponent::command_names() const {
+  std::vector<std::string> names;
+  const int joints = driver_ ? driver_->get_num_joints() : 0;
+  const int sent = has_gripper_ ? joints : joints - 1;
+  for (int i = 0; i < sent; ++i) names.push_back("joint_" + std::to_string(i));
+  return names;
 }
 
 void TrossenArmComponent::set_modes(trossen_arm::Mode mode) {

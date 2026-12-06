@@ -123,6 +123,19 @@ public:
    */
   virtual bool is_episode_lifecycle_enabled() const { return false; }
 
+  /**
+   * @brief A failure of this hardware that ends the session, once it has happened.
+   *
+   * The SessionManager checks it while an episode records and while it waits for a
+   * reset, and stops the session the first time it is non-empty; the episode in
+   * flight is kept. Like the lifecycle hooks, it is checked only on components that
+   * back a registered producer. Called from the SessionManager's thread, so an
+   * implementation must be thread-safe.
+   *
+   * @return Why the hardware failed and what to do; empty while it is healthy
+   */
+  virtual std::string session_fault() const { return {}; }
+
 protected:
   /// @brief Component identifier
   std::string identifier_;

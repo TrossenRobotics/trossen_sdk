@@ -2,6 +2,8 @@ syntax = "proto3";
 package trossen_sdk.msg;
 
 import "Timestamp.proto";
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/wrappers.proto";
 
 // 2D pose: position (x, y) and heading angle (theta).
 message Pose2D {
@@ -45,4 +47,81 @@ message Odometry2D {
   // lift). Outside Twist2D because a lift is not planar motion; see the TODO on
   // Odometry2DRecord in data/record.hpp for why carrying it here is provisional.
   float lift_velocity = 5;
+
+  // Optional base state below: unset when the base has not reported it. Times are the
+  // base controller's sample times mapped onto the host realtime clock by its driver.
+
+  // Lift height above its bottom soft bound (m); unset until the lift homes
+  google.protobuf.FloatValue lift_position = 6;
+  // Sample time of the lift state
+  google.protobuf.Timestamp lift_time = 7;
+  // Odometry the base driver fuses from its sensors
+  FusedOdometry2D fused_odometry = 8;
+  // Drive velocity and steering angle of each swerve module
+  SwerveWheels wheels = 9;
+  // Battery state
+  BaseBattery battery = 10;
+  // Radio controller inputs
+  RadioController radio = 11;
+  // Power hub: its channels power the swerve modules (1), the lift (2) and the arms (3, 4)
+  PowerHub power_hub = 12;
+}
+
+message PowerHubChannel {
+  float current = 1;       // A
+  float temperature = 2;   // switch temperature, degrees Celsius
+  uint32 state = 3;        // 0 off, 1 starting, 2 on, 3 fault
+  uint32 faults = 4;       // latched fault bits, as the base reports them
+}
+
+message PowerHub {
+  bool connected = 1;      // answered the base within the last second
+  uint32 state = 2;        // 0 idle, 1 initializing, 2 running
+  uint32 flags = 3;        // hub flag bits, as the base reports them
+  repeated PowerHubChannel channels = 4;  // channels 1 to 4, in order
+}
+
+message FusedOdometry2D {
+  google.protobuf.Timestamp time = 1;
+  // World frame: x, y in m, theta in rad
+  Pose2D pose = 2;
+  // Base frame: m/s, m/s, rad/s
+  Twist2D twist = 3;
+  // Linear acceleration in the base frame (m/s^2)
+  float acceleration_x = 4;
+  float acceleration_y = 5;
+}
+
+message SwerveWheels {
+  google.protobuf.Timestamp time = 1;
+  // Drive velocity (m/s) and steering angle (rad) per module
+  float front_left_velocity = 2;
+  float front_left_pivot_angle = 3;
+  float front_right_velocity = 4;
+  float front_right_pivot_angle = 5;
+  float back_velocity = 6;
+  float back_pivot_angle = 7;
+}
+
+message BaseBattery {
+  float voltage = 1;           // V
+  float current = 2;           // A, positive when discharging
+  float percent = 3;           // state of charge
+  float temperature = 4;       // degrees Celsius
+  uint32 charging_state = 5;   // 0 stationary, 1 charging, 2 discharging
+}
+
+message RadioController {
+  // Sticks and knobs in [-1, 1]
+  float left_stick_x = 1;
+  float left_stick_y = 2;
+  float right_stick_x = 3;
+  float right_stick_y = 4;
+  float knob_a = 5;
+  float knob_b = 6;
+  // Switches: 1 down, 0 middle, -1 up
+  int32 switch_a = 7;
+  int32 switch_b = 8;
+  int32 switch_c = 9;
+  int32 switch_d = 10;
 }

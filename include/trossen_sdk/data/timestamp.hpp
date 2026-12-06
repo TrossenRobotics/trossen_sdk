@@ -94,6 +94,11 @@ struct Timestamp {
   Timespec device{};
   /// @brief Which clock `device` is expressed in
   DeviceClock device_clock{DeviceClock::None};
+  /// @brief The device's own counter for this sample, before any mapping onto a host
+  ///        clock, valid only when `device_raw_clock` is not DeviceClock::None
+  Timespec device_raw{};
+  /// @brief Which clock `device_raw` is expressed in
+  DeviceClock device_raw_clock{DeviceClock::None};
 
   /// @brief Whether this record carries a usable device timestamp
   bool has_device() const { return device_clock != DeviceClock::None; }
