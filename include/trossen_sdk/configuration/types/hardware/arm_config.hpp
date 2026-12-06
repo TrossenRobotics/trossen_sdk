@@ -121,6 +121,15 @@ struct ArmConfig {
   float gripper_feedback_follower_max{87.5f};
   float gripper_feedback_offset{8.0f};
 
+  /// @brief Leader-side gripper scaling for teleop (0 = off). The leader's gripper reading
+  /// is mapped linearly from 0..gripper_input_max onto 0..gripper_output_max and clamped to
+  /// that range before it is mirrored to the follower. A Glide trigger reports radians
+  /// (0..0.524) while a follower gripper takes metres (0..0.044), so mirroring it 1:1
+  /// commands the follower far past its open stop. Only the teleop reading is scaled;
+  /// recorded leader joints stay raw.
+  float gripper_input_max{0.0f};
+  float gripper_output_max{0.0f};
+
   /// @brief Opt-in one-Euro adaptive low-pass on the positions written by
   /// write_joint(). Off by default: it adds lag, and every arm commanded from a
   /// clean source (a policy, a staged move, an SDK-side trajectory) is better
@@ -260,6 +269,8 @@ struct ArmConfig {
     if (j.contains("gripper_feedback_follower_max")) {
       j.at("gripper_feedback_follower_max").get_to(c.gripper_feedback_follower_max);
     }
+    if (j.contains("gripper_input_max")) j.at("gripper_input_max").get_to(c.gripper_input_max);
+    if (j.contains("gripper_output_max")) j.at("gripper_output_max").get_to(c.gripper_output_max);
     if (j.contains("gripper_feedback_offset")) {
       j.at("gripper_feedback_offset").get_to(c.gripper_feedback_offset);
     }
@@ -315,6 +326,11 @@ struct ArmConfig {
       j["gripper_feedback_leader_max"] = gripper_feedback_leader_max;
       j["gripper_feedback_follower_max"] = gripper_feedback_follower_max;
       j["gripper_feedback_offset"] = gripper_feedback_offset;
+    }
+    // Emit the teleop gripper scaling only when set.
+    if (gripper_output_max > 0.0f) {
+      j["gripper_input_max"] = gripper_input_max;
+      j["gripper_output_max"] = gripper_output_max;
     }
     // Emit staging only when configured. TrossenArmComponent::configure()
     // rejects a present-but-wrong-length staged_position, so an empty array

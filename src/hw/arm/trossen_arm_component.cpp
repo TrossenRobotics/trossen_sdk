@@ -231,6 +231,25 @@ void TrossenArmComponent::configure(const nlohmann::json& config) {
     parse_curve("gripper_feedback_offset", gripper_feedback_offset_);
   }
 
+  // ── Teleop gripper scaling (leader) ──────────────────────────────────────
+  // Maps this leader's gripper reading onto the follower's gripper range, e.g. a Glide trigger
+  // in radians onto a follower gripper in metres, as the Rivet LeRobot teleop does.
+  if (config.contains("gripper_input_max") || config.contains("gripper_output_max")) {
+    gripper_input_max_ = config.value("gripper_input_max", 0.0f);
+    gripper_output_max_ = config.value("gripper_output_max", 0.0f);
+    if (!(std::isfinite(gripper_input_max_) && gripper_input_max_ > 0.0f &&
+          std::isfinite(gripper_output_max_) && gripper_output_max_ > 0.0f)) {
+      throw std::runtime_error(
+        "TrossenArmComponent: 'gripper_input_max' and 'gripper_output_max' must both be "
+        "set and positive");
+    }
+    if (!has_gripper_) {
+      throw std::runtime_error(
+        "TrossenArmComponent: gripper scaling needs a gripper, and this arm is "
+        "configured as 'no_gripper'");
+    }
+  }
+
   // ── Host-side command clamp ──────────────────────────────────────────────
   // Bounds what teleop is allowed to ask for, independently of the arm's own
   // operating limits. NaN entries (JSON null) mean "leave this joint alone", so
@@ -379,6 +398,15 @@ std::vector<float> TrossenArmComponent::read_joint() {
   if (!driver_) return {};
   const auto& positions = driver_->get_robot_output().joint.all.positions;
   return std::vector<float>(positions.begin(), positions.end());
+}
+
+std::vector<float> TrossenArmComponent::read_joint_for_teleop() {
+  std::vector<float> joints = read_joint();
+  if (gripper_output_max_ > 0.0f && has_gripper_ && !joints.empty()) {
+    const float scaled = joints.back() / gripper_input_max_ * gripper_output_max_;
+    joints.back() = std::clamp(scaled, 0.0f, gripper_output_max_);
+  }
+  return joints;
 }
 
 void TrossenArmComponent::write_joint(const std::vector<float>& cmd) {

@@ -138,6 +138,8 @@ public:
 private:
   // Space-specific IO helpers. Called by the nested adapter views.
   std::vector<float> read_joint();
+  /// read_joint() with the gripper scaled for teleop when gripper_output_max is set.
+  std::vector<float> read_joint_for_teleop();
   void               write_joint(const std::vector<float>& cmd);
 
   /// Follower role: current measured gripper effort (N), or nullopt without a
@@ -171,7 +173,7 @@ private:
     TrossenArmComponent* self;
     explicit JointView(TrossenArmComponent* s) : self(s) {}
     std::vector<float> read() override {
-      return self->read_joint();
+      return self->read_joint_for_teleop();
     }
     void write(const std::vector<float>& cmd) override {
       self->write_joint(cmd);
@@ -231,6 +233,10 @@ private:
   float gripper_feedback_leader_max_{27.0f};
   float gripper_feedback_follower_max_{87.5f};
   float gripper_feedback_offset_{8.0f};
+
+  /// Leader-side teleop gripper scaling (see ArmConfig::gripper_input_max). 0 = off.
+  float gripper_input_max_{0.0f};
+  float gripper_output_max_{0.0f};
 
   /// Whether prepare_for_teleop() put this arm's gripper into effort mode, so
   /// end_teleop() releases it only when it was actually engaged. Not merely
