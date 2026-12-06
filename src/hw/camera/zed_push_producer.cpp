@@ -337,6 +337,12 @@ void ZedPushProducer::push_loop(
     std::sscanf(r, "%d %d %d %d", &wobble_v[0], &wobble_v[1], &wobble_v[2], &wobble_v[3]);
   }
   uint64_t wobble_frame = 0;
+  // TROSSEN_ZED_AECOMP=N keeps auto exposure on and switches its target (exposure
+  // compensation 0 or 100) every N frames, so auto exposure keeps re-converging as it does
+  // when the scene changes.
+  const char* aecomp_env = std::getenv("TROSSEN_ZED_AECOMP");
+  const int aecomp_n = aecomp_env != nullptr ? std::atoi(aecomp_env) : 0;
+  uint64_t aecomp_frame = 0;
 
   while (running_.load(std::memory_order_relaxed)) {
     // grab() blocks until a new frame is ready
@@ -483,6 +489,11 @@ void ZedPushProducer::push_loop(
       row.frames_dropped = camera_->getFrameDroppedCount();
       row.cpu = sched_getcpu();
       if (trace.size() < trace.capacity()) trace.push_back(row);
+    }
+
+    if (aecomp_n > 0 && aecomp_frame++ % static_cast<uint64_t>(aecomp_n) == 0) {
+      const bool high = (aecomp_frame / static_cast<uint64_t>(aecomp_n)) % 2 == 1;
+      camera_->setCameraSettings(sl::VIDEO_SETTINGS::EXPOSURE_COMPENSATION, high ? 100 : 0);
     }
 
     if (wobble_n > 0 && wobble_frame++ % static_cast<uint64_t>(wobble_n) == 0) {
