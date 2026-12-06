@@ -11,11 +11,6 @@
 #include <thread>
 #include <vector>
 
-#include <fcntl.h>
-#include <spawn.h>
-#include <sys/wait.h>
-#include <unistd.h>
-
 #include "trossen_sdk/utils/app_utils.hpp"
 
 namespace trossen::utils {
@@ -265,34 +260,6 @@ bool interruptible_sleep(std::chrono::duration<double> duration) {
   }
 
   return true;
-}
-
-
-void announce(const std::string& message) {
-  if (message.empty()) return;
-
-  // Spawn spd-say directly via posix_spawnp (no shell involved). The child submits the
-  // message to the speech daemon and exits.
-  const char* argv[] = {"spd-say", message.c_str(), nullptr};
-
-  // Suppress stderr so missing spd-say doesn't print errors
-  posix_spawn_file_actions_t actions;
-  bool have_actions = (posix_spawn_file_actions_init(&actions) == 0);
-  if (have_actions) {
-    posix_spawn_file_actions_addopen(
-      &actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-  }
-
-  pid_t pid;
-  int err = posix_spawnp(
-    &pid, "spd-say", have_actions ? &actions : nullptr, nullptr,
-    const_cast<char**>(argv), environ);
-  if (have_actions) posix_spawn_file_actions_destroy(&actions);
-
-  // Reap the child, which exits as soon as the message is submitted.
-  if (err == 0) {
-    waitpid(pid, nullptr, 0);
-  }
 }
 
 }  // namespace trossen::utils
