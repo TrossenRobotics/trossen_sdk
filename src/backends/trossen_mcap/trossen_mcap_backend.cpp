@@ -4,9 +4,17 @@
  */
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <cstring>
 #include <iostream>
 #include <unordered_set>
+
+#ifdef __linux__
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 #include "google/protobuf/descriptor.h"
 #include "google/protobuf/descriptor.pb.h"
@@ -104,6 +112,12 @@ bool TrossenMCAPBackend::open() {
     std::cerr << "Unknown image_encoding \"" << cfg_->image_encoding << "\" (expected \""
               << trossen::configuration::TROSSEN_MCAP_IMAGE_ENCODING_RAW << "\" or \""
               << trossen::configuration::TROSSEN_MCAP_IMAGE_ENCODING_VIDEO << "\")\n";
+    return false;
+  }
+  if (cfg_->records_video() && !cfg_->video_codec_is_valid()) {
+    std::cerr << "Unknown video_codec \"" << cfg_->video_codec << "\" (expected \""
+              << trossen::configuration::TROSSEN_MCAP_VIDEO_CODEC_H264 << "\" or \""
+              << trossen::configuration::TROSSEN_MCAP_VIDEO_CODEC_H265 << "\")\n";
     return false;
   }
 #ifndef TROSSEN_ENABLE_VIDEO_ENCODE
@@ -768,7 +782,7 @@ void TrossenMCAPBackend::submit_video_frame(const data::ImageRecord& img, bool d
       p.codec = utils::VideoCodec::H265;
       p.lossless = true;
     } else {
-      p.codec = utils::VideoCodec::H264;
+      p.codec = cfg_->color_is_h265() ? utils::VideoCodec::H265 : utils::VideoCodec::H264;
       p.bitrate_kbps = cfg_->video_bitrate_kbps;
     }
 
@@ -813,6 +827,19 @@ void TrossenMCAPBackend::submit_video_frame(const data::ImageRecord& img, bool d
 }
 
 void TrossenMCAPBackend::video_stream_loop(VideoStream& stream) {
+#ifdef __linux__
+  // Encoding is bulk work with a queue in front of it; camera capture is not. When encoding
+  // competes for the CPU, a camera SDK whose capture threads lose out drops whole frames on
+  // every camera at once (a ZED X loses about a second of frames), so this thread, which does
+  // each frame's color conversion and encode, runs at the lowest priority and only uses CPU
+  // that capture and recording leave idle. Raising one's own nice value needs no privileges.
+  constexpr int kEncoderThreadNice = 19;
+  if (::setpriority(PRIO_PROCESS, static_cast<id_t>(::syscall(SYS_gettid)), kEncoderThreadNice) !=
+      0) {
+    std::cerr << "Video: could not lower encoder thread priority: " << std::strerror(errno)
+              << "\n";
+  }
+#endif
   while (true) {
     VideoJob job;
     {
