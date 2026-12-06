@@ -227,28 +227,28 @@
             "type": "trossen_arm",
             "hardware_id": "follower_left",
             "stream_id": "follower_left",
-            "poll_rate_hz": 60.0,
+            "poll_rate_hz": 120.0,
             "use_device_time": true
         },
         {
             "type": "trossen_arm",
             "hardware_id": "follower_right",
             "stream_id": "follower_right",
-            "poll_rate_hz": 60.0,
+            "poll_rate_hz": 120.0,
             "use_device_time": true
         },
         {
             "type": "trossen_arm",
             "hardware_id": "glide_left",
             "stream_id": "glide_left",
-            "poll_rate_hz": 60.0,
+            "poll_rate_hz": 240.0,
             "use_device_time": true
         },
         {
             "type": "trossen_arm",
             "hardware_id": "glide_right",
             "stream_id": "glide_right",
-            "poll_rate_hz": 60.0,
+            "poll_rate_hz": 240.0,
             "use_device_time": true
         },
         {
@@ -292,19 +292,19 @@
             "type": "teleop_command",
             "hardware_id": "follower_left",
             "stream_id": "follower_left_command",
-            "poll_rate_hz": 60.0
+            "poll_rate_hz": 120.0
         },
         {
             "type": "teleop_command",
             "hardware_id": "follower_right",
             "stream_id": "follower_right_command",
-            "poll_rate_hz": 60.0
+            "poll_rate_hz": 120.0
         },
         {
             "type": "teleop_command",
             "hardware_id": "trossen_base",
             "stream_id": "trossen_base_command",
-            "poll_rate_hz": 30.0
+            "poll_rate_hz": 60.0
         },
         {
             "type": "host_health",

@@ -130,9 +130,11 @@
     },
     "rates_hz": {
         "teleop": 1000,
-        "arms_and_glides_recorded": 60,
-        "arm_commands_recorded": 60,
-        "base_and_base_command_recorded": 30,
+        "arms_recorded": 120,
+        "glides_recorded": 240,
+        "arm_commands_recorded": 120,
+        "base_recorded": 30,
+        "base_command_recorded": 60,
         "cameras": 30,
         "base_imu": 237
     }
