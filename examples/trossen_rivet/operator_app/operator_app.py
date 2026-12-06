@@ -224,8 +224,8 @@ def restart_camera_service(serials: list[str]) -> list[str]:
 DRY_ROBOT = {
     "hardware": {
         "cameras": [{"id": "camera_main", "serial_number": "57315038", "fps": 30, "capture_right": True},
-                    {"id": "camera_left", "serial_number": "94032439", "fps": 30},
-                    {"id": "camera_right", "serial_number": "90990657", "fps": 30}],
+                    {"id": "camera_left", "serial_number": "96568547", "fps": 30},
+                    {"id": "camera_right", "serial_number": "94032439", "fps": 30}],
         "arms": {"follower_left": {"ip_address": "192.168.1.5"}, "follower_right": {"ip_address": "192.168.1.4"},
                  "glide_left": {"ip_address": "192.168.1.3"}, "glide_right": {"ip_address": "192.168.1.2"}},
     },
