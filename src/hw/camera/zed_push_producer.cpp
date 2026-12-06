@@ -331,6 +331,11 @@ void ZedPushProducer::push_loop(
   // over I2C the way auto exposure does when the scene changes.
   const char* wobble_env = std::getenv("TROSSEN_ZED_WOBBLE");
   const int wobble_n = wobble_env != nullptr ? std::atoi(wobble_env) : 0;
+  // TROSSEN_ZED_WOBBLE_RANGE="GAIN_LO GAIN_HI EXP_LO EXP_HI" sets the two values of each.
+  int wobble_v[4] = {40, 42, 60, 62};
+  if (const char* r = std::getenv("TROSSEN_ZED_WOBBLE_RANGE")) {
+    std::sscanf(r, "%d %d %d %d", &wobble_v[0], &wobble_v[1], &wobble_v[2], &wobble_v[3]);
+  }
   uint64_t wobble_frame = 0;
 
   while (running_.load(std::memory_order_relaxed)) {
@@ -482,8 +487,8 @@ void ZedPushProducer::push_loop(
 
     if (wobble_n > 0 && wobble_frame++ % static_cast<uint64_t>(wobble_n) == 0) {
       const bool high = (wobble_frame / static_cast<uint64_t>(wobble_n)) % 2 == 1;
-      camera_->setCameraSettings(sl::VIDEO_SETTINGS::GAIN, high ? 42 : 40);
-      camera_->setCameraSettings(sl::VIDEO_SETTINGS::EXPOSURE, high ? 62 : 60);
+      camera_->setCameraSettings(sl::VIDEO_SETTINGS::GAIN, high ? wobble_v[1] : wobble_v[0]);
+      camera_->setCameraSettings(sl::VIDEO_SETTINGS::EXPOSURE, high ? wobble_v[3] : wobble_v[2]);
     }
 
     // Periodic FPS health report
