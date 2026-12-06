@@ -52,7 +52,11 @@ public:
     int timeout_ms{3000};
     int fps{30};
     bool remove_saturated_areas{false};  ///< SDK 5.x default is false
+    bool capture_right{false};  ///< From the camera's "capture_right" config
   };
+
+  /// @brief Stream id under which camera @p id's right eye is recorded.
+  static std::string right_stream_id(const std::string& id) { return id + "_right"; }
 
   /**
    * @brief Metadata for ZedPushProducer
@@ -66,6 +70,7 @@ public:
     int channels{3};
     bool has_audio{false};
     bool has_depth{false};
+    bool has_right{false};
 
     nlohmann::ordered_json get_info() const override;
     nlohmann::ordered_json get_stream_info() const override;
@@ -96,6 +101,10 @@ private:
   /// @brief Main grab + emit loop (runs on push_thread_)
   void push_loop(const std::function<void(std::shared_ptr<data::RecordBase>)>& emit);
 
+  /// @brief Retrieve @p view into @p buf and return it as an owned cv::Mat in
+  ///        cfg_.color_encoding; returns an empty Mat if retrieval failed.
+  cv::Mat retrieve_color(sl::VIEW view, sl::Mat& buf);
+
   /**
    * @brief Set the device timestamp to the middle of the last grabbed frame's exposure
    *
@@ -118,7 +127,12 @@ private:
 
   /// @brief Reusable sl::Mat buffers to avoid per-frame GPU allocation
   sl::Mat sl_color_;
+  sl::Mat sl_right_;
   sl::Mat sl_depth_;
+
+  /// @brief Grabs whose left eye was retrieved but whose right eye was not. Such a
+  ///        grab is dropped as a whole, so the two streams stay paired one to one.
+  uint64_t unpaired_{0};
 
   /// @brief Device clock of the previous frame, so a change is reported once
   data::DeviceClock last_device_clock_{data::DeviceClock::None};

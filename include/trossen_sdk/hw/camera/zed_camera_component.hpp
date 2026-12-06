@@ -55,6 +55,7 @@ public:
    *   "fps":            30,
    *   "depth_mode":     "NEURAL",      // NONE | NEURAL_LIGHT | NEURAL | NEURAL_PLUS
    *   "use_depth":      true,
+   *   "capture_right":  false,   // also record the right eye (stream <id>_right)
    *   "extra": { ... }                 // passthrough JSON for advanced settings
    * }
    * @endcode
@@ -88,6 +89,9 @@ public:
   /// @brief Whether depth was requested at configure time
   bool get_use_depth() const { return use_depth_; }
 
+  /// @brief Whether the right eye is recorded as its own stream
+  bool get_capture_right() const { return capture_right_; }
+
   /// @brief Get the configured depth mode string (for logging)
   const std::string& get_depth_mode_str() const { return depth_mode_str_; }
 
@@ -104,6 +108,7 @@ private:
   int height_{0};
   int fps_{0};
   bool use_depth_{false};
+  bool capture_right_{false};
   std::string depth_mode_str_{"NONE"};
 };
 
