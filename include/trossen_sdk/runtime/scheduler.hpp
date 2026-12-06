@@ -230,19 +230,22 @@ private:
       }
       uint64_t spin_ns = static_cast<uint64_t>(spin_us) * 1000ULL;
 
-      if (spin_ns > 0 && delta_ns > spin_ns) {
+      if (spin_ns == 0) {
+        // With no spin window the thread sleeps until the deadline. The wait is at most 1 ms
+        // (next_wake_ns starts at now + 1 ms), so waiting in a yield loop instead would hold a
+        // CPU core at 100% for as long as the scheduler runs.
+        std::this_thread::sleep_until(
+          std::chrono::steady_clock::time_point(std::chrono::nanoseconds(next_wake_ns)));
+        continue;
+      }
+      if (delta_ns > spin_ns) {
         std::this_thread::sleep_for(std::chrono::nanoseconds(delta_ns - spin_ns));
-      } else if (delta_ns > 1'500'000ULL) {
-        std::this_thread::sleep_for(std::chrono::nanoseconds(delta_ns - 500'000ULL));
       }
 
       while (running_) {
         now_ns = now_steady_ns();
         if (now_ns >= next_wake_ns) {
           break;
-        }
-        if (spin_ns == 0) {
-          std::this_thread::yield();
         }
       }
     }
