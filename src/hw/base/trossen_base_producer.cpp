@@ -48,10 +48,9 @@ void TrossenBaseProducer::poll(
   const std::function<void(std::shared_ptr<data::RecordBase>)>& emit) {
   if (!driver_ || !component_) return;
 
-  // Two threads reach this driver: this one, and the component's servicing
-  // thread sending heartbeat() at 15Hz. get_wheel_odometry() and get_lift_state()
-  // each return a copy taken under the driver's own status mutex, so reading them
-  // here is safe.
+  // get_wheel_odometry() and get_lift_state() each return a copy taken under the
+  // driver's own status mutex, so this thread can read them while the component
+  // sends commands from other threads.
   const auto odometry = driver_->get_wheel_odometry();
   const auto lift = driver_->get_lift_state();
 
@@ -64,14 +63,14 @@ void TrossenBaseProducer::poll(
   rec->seq = seq_++;
   rec->id = cfg_.stream_id;
 
-  // pose is [x, y, theta] (m, rad) and twist [vx, vy, vyaw] (m/s, rad/s).
-  rec->pose.x     = odometry.pose[0];
-  rec->pose.y     = odometry.pose[1];
-  rec->pose.theta = odometry.pose[2];
+  // position is [x, y, yaw] (m, rad) and velocity [vx, vy, vyaw] (m/s, rad/s).
+  rec->pose.x     = odometry.position[0];
+  rec->pose.y     = odometry.position[1];
+  rec->pose.theta = odometry.position[2];
 
-  rec->twist.linear_x  = odometry.twist[0];
-  rec->twist.linear_y  = odometry.twist[1];
-  rec->twist.angular_z = odometry.twist[2];
+  rec->twist.linear_x  = odometry.velocity[0];
+  rec->twist.linear_y  = odometry.velocity[1];
+  rec->twist.angular_z = odometry.velocity[2];
   rec->lift_velocity   = lift.velocity;
 
   emit(rec);

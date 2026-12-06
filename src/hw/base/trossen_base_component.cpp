@@ -78,14 +78,6 @@ void TrossenBaseComponent::configure(const nlohmann::json& config) {
   max_linear_mps_ = positive_limit(config, "max_linear_mps", max_linear_mps_, id);
   max_angular_rps_ = positive_limit(config, "max_angular_rps", max_angular_rps_, id);
   max_lift_mps_ = positive_limit(config, "max_lift_mps", max_lift_mps_, id);
-  // The driver clamps every lift command to its own maximum, so a higher limit here
-  // would let last_command() report a lift speed the base never ran.
-  if (max_lift_mps_ > trossen_base::ACTUATOR_VELOCITY_MAX) {
-    throw std::runtime_error(
-      "TrossenBaseComponent '" + id + "': 'max_lift_mps' must not exceed the "
-      "driver's maximum of " + std::to_string(trossen_base::ACTUATOR_VELOCITY_MAX) +
-      " m/s, got " + std::to_string(max_lift_mps_));
-  }
   ready_timeout_s_ = config.value("ready_timeout_s", ready_timeout_s_);
 
   // Not routed through positive_limit(): zero is the meaningful "disabled"
@@ -111,13 +103,32 @@ void TrossenBaseComponent::configure(const nlohmann::json& config) {
   // enabling it would make an unplugged lidar fail the whole bring-up.
   driver_ = std::make_shared<trossen_base::TrossenBase>();
   try {
-    driver_->configure(/*use_lidar=*/false, ready_timeout_s_);
+    driver_->configure(/*use_lidar=*/false, /*clear_faults=*/false, ready_timeout_s_);
   } catch (const std::exception& e) {
     driver_.reset();
     throw std::runtime_error(
       "TrossenBaseComponent '" + id + "': base failed to configure within " +
       std::to_string(ready_timeout_s_) + "s. Check that the base is powered on, "
       "not e-stopped, and that can0 is up. " + e.what());
+  }
+
+  // The base refuses every motion command until the lift is homed.
+  if (!driver_->is_lift_homed()) {
+    driver_.reset();
+    throw std::runtime_error(
+      "TrossenBaseComponent '" + id + "': the lift is not homed, so the base "
+      "refuses motion commands. Home it with TrossenBase::home_lift() first.");
+  }
+
+  // The firmware clamps every lift command to this parameter, so a higher limit
+  // here would let last_command() report a lift speed the base never ran.
+  const double lift_max = driver_->get_lift_velocity_maximum();
+  if (max_lift_mps_ > lift_max) {
+    driver_.reset();
+    throw std::runtime_error(
+      "TrossenBaseComponent '" + id + "': 'max_lift_mps' must not exceed the "
+      "base's lift velocity maximum of " + std::to_string(lift_max) +
+      " m/s, got " + std::to_string(max_lift_mps_));
   }
 
   // Start from a known standstill rather than inheriting whatever the previous
@@ -142,20 +153,18 @@ void TrossenBaseComponent::configure(const nlohmann::json& config) {
 void TrossenBaseComponent::home_modules() {
   const auto& id = get_identifier();
 
-  // Ordered AFTER the servicing thread starts, and that ordering is load
-  // bearing: home_modules() blocks this thread until the firmware confirms
-  // (its reply timeout is 120s), while the connection heartbeat is only sent
-  // from update_loop(). The base times out after 500 ms without one, so homing
-  // first would leave the link silent for the whole operation and invite a
-  // comm-loss fault.
+  // home_wheels() blocks this thread until the firmware confirms. The driver's
+  // CAN thread keeps sending the heartbeat meanwhile.
   std::cout << "TrossenBaseComponent '" << id
             << "': homing swerve modules, this can take a moment..." << std::endl;
 
-  if (!driver_->home_modules()) {
+  try {
+    driver_->home_wheels();
+  } catch (const std::exception& e) {
     throw std::runtime_error(
-      "TrossenBaseComponent '" + id + "': swerve module homing failed. The base "
-      "reported ready but did not confirm homing. Check that no pivot module is "
-      "obstructed and that the base has no latched fault, then try again.");
+      "TrossenBaseComponent '" + id + "': swerve module homing failed. Check that "
+      "no pivot module is obstructed and that the base has no latched fault, then "
+      "try again. " + e.what());
   }
 
   std::cout << "TrossenBaseComponent '" << id << "': swerve modules homed"
@@ -169,15 +178,12 @@ void TrossenBaseComponent::update_loop() {
 
   while (update_running_.load(std::memory_order_relaxed)) {
     try {
-      // Ordered BEFORE heartbeat(), so the tick that notices the link is stale
-      // is also the tick that puts the standstill on the wire.
       enforce_command_freshness();
-      driver_->heartbeat();
     } catch (const std::exception& e) {
-      // Servicing must not die on one bad cycle, or the base stops responding
-      // to commands with no obvious cause.
+      // An exception here would otherwise end the thread, and with it the
+      // command freshness check.
       std::cerr << "TrossenBaseComponent '" << get_identifier()
-                << "': heartbeat() failed: " << e.what() << std::endl;
+                << "': servicing tick failed: " << e.what() << std::endl;
     }
     next_tick += period;
     std::this_thread::sleep_until(next_tick);
@@ -229,9 +235,44 @@ void TrossenBaseComponent::send(float linear, float angular, float lift, float l
   // thread and the servicing thread.
   std::lock_guard<std::mutex> lock(command_mutex_);
 
-  // set_velocities takes [x, y, yaw]: forward, lateral, yaw.
-  driver_->set_velocities({linear, lateral, angular});
-  driver_->set_lift_velocity(lift);
+  // The driver refuses every motion command, a stop included, while the base is
+  // e-stopped, under radio control, holding a critical fault, homing, or has an
+  // unhomed lift. In each of those states the base does not take CAN velocity
+  // commands. The driver also logs a critical message for each command it
+  // refuses, and teleop writes at up to 1 kHz, so the states that can be queried
+  // are checked before calling it.
+  std::string refusal;
+  if (driver_->is_e_stopped()) {
+    refusal = "the base is e-stopped";
+  } else if (driver_->is_radio_controller_override()) {
+    refusal = "the radio controller has control";
+  } else if (driver_->has_critical_fault()) {
+    refusal = "the base has a critical fault";
+  } else if (!driver_->is_lift_homed()) {
+    refusal = "the lift is not homed";
+  } else {
+    try {
+      // set_velocities takes [x, y, yaw]: forward, lateral, yaw.
+      driver_->set_velocities({linear, lateral, angular});
+      driver_->set_lift_velocity(lift);
+    } catch (const std::exception& e) {
+      refusal = e.what();
+    }
+  }
+
+  if (!refusal.empty()) {
+    if (!send_refused_.exchange(true, std::memory_order_relaxed)) {
+      std::cerr << "TrossenBaseComponent '" << get_identifier()
+                << "': base is not taking commands (" << refusal
+                << "), recording zero until it does" << std::endl;
+    }
+    last_command_.fill(0.0f);
+    return;
+  }
+  if (send_refused_.exchange(false, std::memory_order_relaxed)) {
+    std::cout << "TrossenBaseComponent '" << get_identifier()
+              << "': base is accepting commands again" << std::endl;
+  }
 
   last_command_[ba::kLinear]  = linear;
   last_command_[ba::kAngular] = angular;
@@ -262,16 +303,16 @@ void TrossenBaseComponent::write(const std::vector<float>& cmd) {
   // caller sending malformed commands is not a working link.
   last_command_ns_.store(now_ns(), std::memory_order_relaxed);
 
-  // Honour the e-stop rather than pushing commands against it: keep servicing
-  // the driver, but command a standstill so releasing the e-stop cannot hand
-  // the wheels a stale velocity from before it was pressed.
+  // The driver refuses motion commands while the base is e-stopped, so nothing
+  // is sent and the recorded command is zero.
   if (driver_->is_e_stopped()) {
     if (!estop_reported_.exchange(true)) {
       std::cerr << "TrossenBaseComponent '" << get_identifier()
-                << "': base is e-stopped, commanding zero velocity until it is "
+                << "': base is e-stopped, recording zero velocity until it is "
                 << "released" << std::endl;
     }
-    send(0.0f, 0.0f, 0.0f, 0.0f);
+    std::lock_guard<std::mutex> lock(command_mutex_);
+    last_command_.fill(0.0f);
     return;
   }
   estop_reported_.store(false, std::memory_order_relaxed);

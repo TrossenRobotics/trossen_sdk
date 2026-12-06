@@ -61,26 +61,24 @@ namespace trossen::hw::base {
  * `base_axis` layout: `kLinear` and `kLateral` map to the swerve drive's two
  * translational degrees of freedom and `kLift` to the vertical actuator.
  *
- * The base drops the connection unless it receives a heartbeat at least every
- * 500 ms, which does not happen on the teleop write path — a leader that stops
- * writing must not fault the base mid-motion. So the component owns a thread
- * sending `heartbeat()` at a fixed rate, independent of whether teleop is
- * running.
+ * The trossen_base driver sends the base's connection heartbeat from its own
+ * CAN thread. The base firmware stops the wheels and lift when no velocity
+ * command arrives within its velocity timeout, a base parameter of 100 to
+ * 1000 ms.
  *
- * ### That servicing thread is why `command_timeout_ms` exists
+ * ### `command_timeout_ms`
  *
- * The wheels hold their last commanded velocity, and the heartbeat keeps the
- * connection alive — so a base told to drive keeps driving until something says
- * otherwise, whether or not anything is still commanding it. A
- * mirror loop that dies, a session that ends without `end_teleop()`, a host
- * process wedged on something else: all of them leave a moving robot with
- * nobody at the controls, and none of them are visible from here.
+ * The component runs a servicing thread at a fixed rate, whether or not teleop
+ * is running. A mirror loop that dies, a session that ends without
+ * `end_teleop()`, or a host process stuck on something else all leave the base
+ * with its last command and nobody at the controls.
  *
- * So the servicing thread also checks how old the last accepted command is,
- * and commands a standstill once it exceeds `command_timeout_ms`. The check
- * arms on the FIRST `write()` — before that there is nothing to go stale, and a
- * caller that configures the base without ever driving it (a diagnostic, a
- * hardware test) should not be told its link is dead.
+ * On each tick the servicing thread checks how old the last accepted command
+ * is, and commands a standstill once it exceeds `command_timeout_ms`. This
+ * limit is set on the host, so it holds whatever the base's velocity timeout
+ * parameter is. The check arms on the first `write()`: before that nothing has
+ * commanded the base, and a caller that configures the base without driving it
+ * (a diagnostic, a hardware test) is not told its link is dead.
  *
  * This is deliberately independent of `TeleopController`'s leader watchdog.
  * That one detects a leader that stopped answering and needs the host to react;
@@ -110,8 +108,9 @@ public:
    *        and (unless `home_on_configure` is false) home the swerve modules.
    *
    * @throws std::runtime_error if the base does not become ready within
-   *         `ready_timeout_s`, if homing is requested and does not complete, or
-   *         if any configured limit is not positive.
+   *         `ready_timeout_s`, if the lift is not homed, if homing is requested
+   *         and does not complete, if any configured limit is not positive, or
+   *         if `max_lift_mps` exceeds the base's lift velocity maximum.
    */
   void configure(const nlohmann::json& config) override;
 
@@ -172,7 +171,8 @@ public:
 
   /// Apply `[linear, angular, lift, lateral]`, clamping each axis to its
   /// configured maximum. Axes absent from a shorter vector are treated as zero.
-  /// While the base is e-stopped this commands zero instead of the request.
+  /// While the base is e-stopped nothing is sent and the recorded command is
+  /// zero.
   ///
   /// Also stamps the command clock the freshness watchdog measures against, so
   /// a rejected write (too short a vector) does NOT count as a live link.
@@ -182,8 +182,7 @@ public:
   void end_teleop() override;
 
 private:
-  /// Sends `heartbeat()` until `update_running_` clears, enforcing command
-  /// freshness on the way.
+  /// Enforces command freshness once per tick until `update_running_` clears.
   void update_loop();
 
   /// Command a standstill if the last accepted command is older than
@@ -200,14 +199,14 @@ private:
   void disarm_command_watchdog();
 
   /// Send `(linear, lateral, angular, lift)` to the driver and record it as the
-  /// last command. Values must already be clamped.
+  /// last command. Values must already be clamped. While the base is not taking
+  /// commands (e-stop, radio control, a critical fault, an unhomed lift), nothing
+  /// is sent, the state is logged once, and the recorded command is zero.
   void send(float linear, float angular, float lift, float lateral);
 
   std::shared_ptr<trossen_base::TrossenBase> driver_;
 
-  /// Rate at which update_loop() sends the heartbeat. The driver sends at most
-  /// one every 100 ms and the base times out after 500 ms, so 15 Hz keeps it
-  /// alive with margin.
+  /// Rate at which update_loop() checks command freshness.
   static constexpr double kUpdateHz = 15.0;
 
   std::thread update_thread_;
@@ -221,6 +220,10 @@ private:
 
   /// One-shot so an e-stop held down does not log at the teleop rate.
   std::atomic<bool> estop_reported_{false};
+
+  /// Set while the driver is refusing commands, so the refusal is logged once
+  /// and the next accepted command is logged as a recovery.
+  std::atomic<bool> send_refused_{false};
 
   /// steady_clock nanoseconds at the last accepted write(). Zero means the
   /// watchdog is UNARMED — no command has ever arrived, so none can be late.
@@ -249,7 +252,8 @@ private:
 
   float max_linear_mps_{0.6f};
   float max_angular_rps_{1.2f};
-  /// Matches the driver's own clamp, ACTUATOR_VELOCITY_MAX in trossen_base.
+  /// configure() checks this against the base's lift velocity maximum
+  /// parameter, which the firmware clamps lift commands to.
   float max_lift_mps_{0.05f};
   double ready_timeout_s_{60.0};
 
