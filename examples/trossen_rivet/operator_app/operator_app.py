@@ -232,6 +232,7 @@ class OperatorApp:
         self.episodes: int | None = None
 
         self.session: Session | None = None
+        self.started_mono = time.monotonic()
         self.state = "STOPPED"
         self.was_running = False
         self.last_session_practice = False
@@ -583,12 +584,19 @@ class OperatorApp:
 
     # ---------- loop ----------
     def tick(self) -> None:
+        running = self.running()
         log = newest_log(self.parent)
+        # A log last written before this app started, with no recorder running, belongs to a
+        # session from before a power cycle or an app restart. Its errors were shown then, so the
+        # screen starts clean and follows the next session. The start time is worked out from the
+        # monotonic clock because after a boot the app can start before chrony sets the clock.
+        started = time.time() - (time.monotonic() - self.started_mono)
+        if log is not None and not running and log.stat().st_mtime < started:
+            log = None
         if log is not None and (self.session is None or log != self.session.path):
             self.session = Session(log, None if self.dry else Path(self.cfg["robot_config"]))
         if self.session is not None:
             self.session.update()
-        running = self.running()
         state, big, mid, small = describe(self.session, running)
         self.state = state
         if self.session is not None and self.session.practice:
