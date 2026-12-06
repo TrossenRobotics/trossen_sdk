@@ -467,3 +467,96 @@ TEST(VideoEncoderJetsonTest, RejectsWrongFrameSize) {
   const auto frame = make_jetson_frame(0);
   EXPECT_GT(encoder->encode(frame.data(), frame.size()).data.size(), 0u);
 }
+
+// ============================================================================
+// JETSON H.265 TESTS: NVIDIA Jetson's hardware H.265 encoder (nvv4l2h265enc) for color.
+// Each skips on a machine without it.
+// ============================================================================
+
+namespace {
+
+VideoEncoder::Params jetson_h265_params() {
+  VideoEncoder::Params p = jetson_params();
+  p.codec = VideoCodec::H265;
+  return p;
+}
+
+/// @brief H.265 NAL unit types in Annex B data (bits 1..6 of the first header byte).
+std::vector<int> h265_nal_types(std::span<const std::byte> data) {
+  std::vector<int> types;
+  for (size_t i = find_start_code(data); i != std::string::npos; i = find_start_code(data, i + 3)) {
+    const size_t header = static_cast<uint8_t>(data[i + 2]) == 1 ? i + 3 : i + 4;
+    if (header < data.size()) types.push_back((static_cast<uint8_t>(data[header]) >> 1) & 0x3F);
+  }
+  return types;
+}
+
+/**
+ * @brief Count coded pictures in Annex B H.265 data: VCL NALs (types 0 to 31) that begin a
+ *        picture. first_slice_segment_in_pic_flag is the first bit after the two-byte NAL header.
+ */
+int h265_picture_count(std::span<const std::byte> data) {
+  int pictures = 0;
+  for (size_t i = find_start_code(data); i != std::string::npos; i = find_start_code(data, i + 3)) {
+    const size_t header = static_cast<uint8_t>(data[i + 2]) == 1 ? i + 3 : i + 4;
+    if (header + 2 >= data.size()) break;
+    const int type = (static_cast<uint8_t>(data[header]) >> 1) & 0x3F;
+    if (type < 32 && (static_cast<uint8_t>(data[header + 2]) & 0x80) != 0) ++pictures;
+  }
+  return pictures;
+}
+
+}  // namespace
+
+TEST(VideoEncoderJetsonTest, H265ReportsResolvedEncoderName) {
+  auto encoder = VideoEncoder::create(jetson_h265_params());
+  if (!encoder) GTEST_SKIP() << "Jetson hardware encoder not available";
+  EXPECT_EQ(encoder->encoder_name(), "nvv4l2h265enc");
+  EXPECT_EQ(encoder->codec(), VideoCodec::H265);
+}
+
+// "auto" picks the hardware encoder for H.265 color, and never for lossless depth.
+TEST(VideoEncoderJetsonTest, AutoPrefersJetsonForH265ColorOnly) {
+  if (!VideoEncoder::create(jetson_h265_params())) {
+    GTEST_SKIP() << "Jetson hardware encoder not available";
+  }
+  VideoEncoder::Params color = jetson_h265_params();
+  color.encoder = "auto";
+  auto color_encoder = VideoEncoder::create(color);
+  ASSERT_NE(color_encoder, nullptr);
+  EXPECT_EQ(color_encoder->encoder_name(), "nvv4l2h265enc");
+
+  VideoEncoder::Params depth = color;
+  depth.lossless = true;
+  auto depth_encoder = VideoEncoder::create(depth);
+  ASSERT_NE(depth_encoder, nullptr);
+  EXPECT_NE(depth_encoder->encoder_name(), "nvv4l2h265enc");
+}
+
+// The H.264 invariants, for H.265: one picture per packet from the first frame, an IDR
+// carrying VPS/SPS/PPS exactly every gop_size frames, and nothing else marked a keyframe.
+TEST(VideoEncoderJetsonTest, H265BitstreamMatchesRecorderInvariants) {
+  auto params = jetson_h265_params();
+  params.gop_size = 5;
+  auto encoder = VideoEncoder::create(params);
+  if (!encoder) GTEST_SKIP() << "Jetson hardware encoder not available";
+
+  for (int i = 0; i < 40; ++i) {
+    const auto frame = make_jetson_frame(i);
+    const auto result = encoder->encode(frame.data(), frame.size());
+    ASSERT_GT(result.data.size(), 0u) << "empty packet for frame " << i;
+    EXPECT_EQ(find_start_code(result.data), 0u) << "frame " << i << " is not Annex B";
+    EXPECT_EQ(h265_picture_count(result.data), 1)
+        << "frame " << i << " packet should hold exactly one picture";
+
+    const bool expect_key = i % params.gop_size == 0;
+    EXPECT_EQ(result.is_keyframe, expect_key) << "frame " << i;
+    const std::vector<int> nals = h265_nal_types(result.data);
+    const auto has = [&nals](int t) { return std::find(nals.begin(), nals.end(), t) != nals.end(); };
+    // 32 VPS, 33 SPS, 34 PPS, 19/20 IDR slices.
+    EXPECT_EQ(has(19) || has(20), expect_key) << "frame " << i;
+    if (expect_key) {
+      EXPECT_TRUE(has(32) && has(33) && has(34)) << "keyframe " << i << " lacks VPS/SPS/PPS";
+    }
+  }
+}

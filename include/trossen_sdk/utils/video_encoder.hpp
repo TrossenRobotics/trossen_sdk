@@ -13,7 +13,7 @@ namespace trossen::utils {
 /// `format`).
 enum class VideoCodec {
   H264,  ///< 8-bit color; the default for camera streams.
-  H265,  ///< HEVC Main 12; used for 12-bit depth (`gray12le`).
+  H265,  ///< HEVC: 8-bit color, or Main 12 for lossless 12-bit depth (`gray12le`).
 };
 
 /// @brief The CompressedVideo `format` string for a codec ("h264" / "h265").
@@ -39,12 +39,12 @@ class VideoEncoder {
      * small.
      */
     int gop_size{10};
-    /// @brief Which bitstream to produce: H264 for color, H265 for lossless depth.
+    /// @brief Which bitstream to produce: H264 or H265 for color; H265 for lossless depth.
     VideoCodec codec{VideoCodec::H264};
     /**
      * @brief Preferred encoder name, or "auto" to probe hardware then software.
-     * Accepted: "auto", "jetson"/"nvv4l2" (NVIDIA Jetson's hardware encoder, H264 only), "nvenc",
-     * "vaapi", "x264"/"x265", or a literal encoder name (e.g. "h264_nvenc", "nvv4l2h264enc").
+     * Accepted: "auto", "jetson"/"nvv4l2" (NVIDIA Jetson's hardware encoder, color only), "nvenc",
+     * "vaapi", "x264"/"x265", or a literal encoder name (e.g. "h264_nvenc", "nvv4l2h265enc").
      */
     std::string encoder{"auto"};
     /// @brief Lossless mode (depth): disables rate control, requires H265.
@@ -69,13 +69,13 @@ class VideoEncoder {
   /**
    * @brief Encode one raw frame.
    *
-   * @param data Raw pixel bytes: BGR8 for H264, packed 12-bit depth codes for H265.
+   * @param data Raw pixel bytes: BGR8 for color, packed 12-bit depth codes for lossless depth.
    * @param size Byte length of `data`; must match width*height*bytes-per-pixel for this encoder.
    * @return The encoded bytes for this frame (empty on failure, reason logged to stderr).
    */
   EncodedFrame encode(const uint8_t* data, size_t size);
 
-  /// @brief Name of the encoder actually opened (e.g. "libx264", "h264_nvenc", "nvv4l2h264enc").
+  /// @brief Name of the encoder actually opened (e.g. "libx264", "h264_nvenc", "nvv4l2h265enc").
   const std::string& encoder_name() const;
 
   /// @brief Which codec this encoder was built for.
