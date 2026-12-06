@@ -14,7 +14,13 @@
  * once start() is called.  ZedCameraComponent must not call grab() concurrently.
  */
 
+#include <sched.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <iostream>
+#include <vector>
 #include <limits>
 #include <memory>
 #include <sstream>
@@ -39,6 +45,17 @@
 #endif
 
 namespace trossen::hw::camera {
+
+// BENCH MEASUREMENT ONLY (not for production): per-frame trace of the grab thread, written
+// at stop() to $TROSSEN_ZED_TRACE_DIR/<stream>.trace.csv when that variable is set.
+namespace {
+struct TraceRow {
+  uint64_t grab_start, grab_end, retrieve_end, emit_end, image_ns;
+  uint32_t frames_dropped;
+  int cpu;
+};
+uint64_t trace_now() { return data::now_mono().to_ns(); }
+}  // namespace
 
 /// Maximum valid depth value (millimetres) when quantizing F32 → U16.
 /// Matches std::numeric_limits<uint16_t>::max() (65 535 mm ≈ 65.5 m), which
@@ -259,6 +276,7 @@ void ZedPushProducer::stop() {
   line << "[ZedPushProducer] Stopped push thread for stream '" << cfg_.stream_id
        << "'. produced=" << stats_.produced << " dropped=" << stats_.dropped;
   if (cfg_.capture_right) line << " unpaired=" << unpaired_;
+  line << " zed_frames_dropped=" << camera_->getFrameDroppedCount();
   line << '\n';
   std::cout << line.str() << std::flush;
 }
@@ -303,9 +321,16 @@ void ZedPushProducer::push_loop(
   sl::RuntimeParameters rt;
   rt.remove_saturated_areas = cfg_.remove_saturated_areas;
 
+  const char* trace_dir = std::getenv("TROSSEN_ZED_TRACE_DIR");
+  std::vector<TraceRow> trace;
+  if (trace_dir != nullptr) trace.reserve(80000);
+  TraceRow row{};
+
   while (running_.load(std::memory_order_relaxed)) {
     // grab() blocks until a new frame is ready
+    row.grab_start = trace_now();
     sl::ERROR_CODE grab_err = camera_->grab(rt);
+    row.grab_end = trace_now();
     if (grab_err != sl::ERROR_CODE::SUCCESS) {
       // sl::toString returns an sl::String; wrapping in std::string avoids
       // dangling pointer when the temporary sl::String is destroyed
@@ -336,6 +361,7 @@ void ZedPushProducer::push_loop(
       }
     }
 
+    row.retrieve_end = trace_now();
     auto rec = std::make_shared<data::ImageRecord>();
     rec->image = std::move(color_out);
     rec->width = static_cast<uint32_t>(w);
@@ -388,6 +414,16 @@ void ZedPushProducer::push_loop(
     if (cfg_.use_device_time) {
       stamp_center_of_exposure(ts);
     }
+#else
+    // BENCH MEASUREMENT ONLY: SDKs before 5.5 have no center-of-exposure time, so the
+    // frame-extraction time stands in for it to measure exposure-slot gaps.
+    if (cfg_.use_device_time) {
+      const uint64_t image_ns = camera_->getTimestamp(sl::TIME_REFERENCE::IMAGE).getNanoseconds();
+      if (image_ns != 0) {
+        ts.device = data::Timespec::from_ns(image_ns);
+        ts.device_clock = data::DeviceClock::HostMapped;
+      }
+    }
 #endif
 
     // Inter-frame timing
@@ -429,6 +465,14 @@ void ZedPushProducer::push_loop(
                 << std::endl;
     }
 
+    if (trace_dir != nullptr) {
+      row.emit_end = trace_now();
+      row.image_ns = camera_->getTimestamp(sl::TIME_REFERENCE::IMAGE).getNanoseconds();
+      row.frames_dropped = camera_->getFrameDroppedCount();
+      row.cpu = sched_getcpu();
+      if (trace.size() < trace.capacity()) trace.push_back(row);
+    }
+
     // Periodic FPS health report
     if (cfg_.fps > 0 && stats_.produced >= next_health_report_frame_) {
       double avg_if_ms = 0.0;
@@ -456,6 +500,15 @@ void ZedPushProducer::push_loop(
       uint64_t interval = static_cast<uint64_t>(cfg_.fps) * 10;
       if (interval == 0) interval = 300;
       next_health_report_frame_ += interval;
+    }
+  }
+
+  if (trace_dir != nullptr) {
+    std::ofstream out(std::string(trace_dir) + "/" + cfg_.stream_id + ".trace.csv");
+    out << "grab_start,grab_end,retrieve_end,emit_end,image_ns,frames_dropped,cpu\n";
+    for (const auto& r : trace) {
+      out << r.grab_start << ',' << r.grab_end << ',' << r.retrieve_end << ',' << r.emit_end
+          << ',' << r.image_ns << ',' << r.frames_dropped << ',' << r.cpu << '\n';
     }
   }
 }
