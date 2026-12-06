@@ -62,3 +62,10 @@ tasks:
     reset_s: 120
     episode_choices: [1, 2, 3, 4, 5, 6]
     default_episodes: 6
+  - id: card_in_envelope
+    name: Card in envelope
+    text: Put the blue card in the envelope and seal it.
+    episode_s: 1200
+    reset_s: 120
+    episode_choices: [1, 2, 3, 4, 5, 6]
+    default_episodes: 6
