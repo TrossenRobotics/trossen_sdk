@@ -104,6 +104,13 @@ public:
    * Push producers manage their own threads. They are started after the sink is
    * created and before the scheduler, stopped before the scheduler during episode end.
    *
+   * Each stop() runs on its own thread. If it has not returned after the session's
+   * push_producer_stop_timeout, the producer is abandoned: records it emits from then on
+   * are dropped, the episode is closed without it, and later start_episode() calls are
+   * refused. The thread still running stop() holds a reference to the producer, and the
+   * producer's emit callback holds the sink, so neither is destroyed while the producer's
+   * threads can still use them.
+   *
    * @param producer Shared pointer to push producer
    *
    * Must be called before start_episode().
@@ -142,7 +149,8 @@ public:
   /**
    * @brief Start a new episode
    *
-   * @return true on success, false if max_episodes reached or setup fails
+   * @return true on success, false if max_episodes reached, setup fails, or a push
+   *         producer was abandoned at the end of an earlier episode
    *
    * - Creates the episode's backend output file (e.g. a UUIDv7 <id>.mcap file)
    * - Instantiates Backend + Sink
@@ -158,7 +166,8 @@ public:
    * @brief Stop the current episode
    *
    * - Joins monitor thread
-   * - Stops push producers
+   * - Stops push producers, all at once, waiting at most push_producer_stop_timeout; a
+   *   producer still stopping then is abandoned (see add_push_producer())
    * - Stops Scheduler (producers stop polling)
    * - Drains Sink queue (writes all pending records)
    * - Flushes and closes Backend
@@ -602,6 +611,14 @@ private:
   /// @brief Push producer registration info
   struct PushProducerEntry {
     std::shared_ptr<hw::PushProducer> producer;
+    /// @brief Name for messages: the metadata id, read at registration
+    std::string name;
+    /// @brief Checked by the producer's emit callback, which drops records while it is
+    /// false. Made for each episode; cleared when the producer is abandoned.
+    std::shared_ptr<std::atomic<bool>> emitting;
+    /// @brief stop() did not return within push_producer_stop_timeout and is still running
+    /// on a detached thread, so the producer is not started or stopped again.
+    bool abandoned{false};
   };
 
   /// @brief Registered push producers (persists across episodes)
@@ -644,6 +661,15 @@ private:
    * @note Caller must NOT hold episode_mutex_ (this method acquires it)
    */
   void teardown_episode(bool discard);
+
+  /**
+   * @brief Stop every push producer that is not abandoned, waiting at most
+   * push_producer_stop_timeout for all of them together
+   *
+   * Producers whose stop() has not returned by then are marked abandoned and their emit
+   * callbacks closed.
+   */
+  void stop_push_producers_();
 
   /**
    * @brief Background monitoring loop for auto-stop

@@ -10,6 +10,7 @@
 #include <ctime>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -104,11 +105,15 @@ void TrossenBaseImuProducer::stop() {
   const uint32_t base_dropped = stats.device_dropped - start_stats_.device_dropped;
   stats_.dropped += gaps + overflows;
 
-  std::cout << "TrossenBaseImuProducer '" << cfg_.stream_id << "': " << episode_records_
-            << " samples in " << elapsed_s << " s ("
-            << (elapsed_s > 0.0 ? static_cast<double>(episode_records_) / elapsed_s : 0.0)
-            << " Hz), " << gaps << " sequence gaps, " << overflows
-            << " queue overflows, " << base_dropped << " dropped on the base" << std::endl;
+  // One write for the whole line: the SessionManager stops producers concurrently, and
+  // separate writes from several producers interleave mid-line.
+  std::ostringstream line;
+  line << "TrossenBaseImuProducer '" << cfg_.stream_id << "': " << episode_records_
+       << " samples in " << elapsed_s << " s ("
+       << (elapsed_s > 0.0 ? static_cast<double>(episode_records_) / elapsed_s : 0.0)
+       << " Hz), " << gaps << " sequence gaps, " << overflows
+       << " queue overflows, " << base_dropped << " dropped on the base\n";
+  std::cout << line.str() << std::flush;
 
   emit_ = nullptr;
 }

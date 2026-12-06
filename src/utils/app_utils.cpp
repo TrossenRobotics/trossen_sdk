@@ -3,7 +3,11 @@
  * @brief Implementation of shared utilities for Trossen SDK applications
  */
 
+#include <unistd.h>
+
 #include <csignal>
+#include <cstdio>
+#include <cstdlib>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -12,6 +16,7 @@
 #include <vector>
 
 #include "trossen_sdk/utils/app_utils.hpp"
+#include "trossen_sdk/utils/log_capture.hpp"
 
 namespace trossen::utils {
 
@@ -260,6 +265,45 @@ bool interruptible_sleep(std::chrono::duration<double> duration) {
   }
 
   return true;
+}
+
+void exit_without_teardown(int code, std::chrono::milliseconds log_timeout) {
+  std::cout.flush();
+  std::cerr.flush();
+  std::fflush(stdout);
+  std::fflush(stderr);
+  LogCapture::instance().drain(log_timeout);
+  std::_Exit(code);
+}
+
+void exit_after_timeout(std::chrono::duration<double> timeout, int code) {
+  std::cout.flush();
+  std::cerr.flush();
+  // Constructed here, on the caller's thread, so the timer thread never constructs it.
+  LogCapture* capture = &LogCapture::instance();
+  std::thread([timeout, code, capture]() {
+    std::this_thread::sleep_for(timeout);
+    // This can run while static destructors are running, or while another thread holds the
+    // stdout lock, so it writes with write(2) and flushes stdio only if the lock is free.
+    char line[160];
+    const int n = std::snprintf(
+      line, sizeof(line),
+      "[exit] teardown still running %.1f s after the output files were closed; "
+      "ending the process with status %d\n",
+      timeout.count(), code);
+    if (n > 0) {
+      const ssize_t written = ::write(STDERR_FILENO, line, static_cast<size_t>(n));
+      (void)written;
+    }
+    for (FILE* stream : {stdout, stderr}) {
+      if (::ftrylockfile(stream) == 0) {
+        ::fflush_unlocked(stream);
+        ::funlockfile(stream);
+      }
+    }
+    capture->drain(std::chrono::milliseconds(500));
+    std::_Exit(code);
+  }).detach();
 }
 
 }  // namespace trossen::utils

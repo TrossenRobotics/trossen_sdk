@@ -29,6 +29,10 @@ struct SessionManagerConfig : public BaseConfig {
   /// Seconds a camera stream may go without a frame during an episode before the session
   /// stops and saves the episode. Zero = never stop for this.
   double camera_stall_timeout{15.0};
+  /// Seconds an episode's end waits for the push producers to stop, all stopping at once.
+  /// A producer still stopping then is left running on its own thread and the episode is
+  /// closed without it. Zero = wait as long as stop() takes.
+  double push_producer_stop_timeout{5.0};
 
   std::string type() const override { return "session_manager"; }
 
@@ -65,6 +69,10 @@ struct SessionManagerConfig : public BaseConfig {
     }
     if (j.contains("camera_stall_timeout")) {
       c.camera_stall_timeout = std::max(0.0, j.at("camera_stall_timeout").get<double>());
+    }
+    if (j.contains("push_producer_stop_timeout")) {
+      c.push_producer_stop_timeout =
+        std::max(0.0, j.at("push_producer_stop_timeout").get<double>());
     }
 
     return c;

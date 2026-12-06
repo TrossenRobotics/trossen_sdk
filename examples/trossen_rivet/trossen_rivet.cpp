@@ -49,8 +49,14 @@
 #include "trossen_sdk/runtime/push_producer_registry.hpp"
 #include "trossen_sdk/runtime/session_manager.hpp"
 #include "trossen_sdk/utils/log_capture.hpp"
+#include "trossen_sdk/utils/timed_call.hpp"
 
 #include "trossen_sdk/utils/app_utils.hpp"
+
+/// After "[status] ... exited" the process still destroys the SessionManager and the hardware
+/// (each ZED camera's close() is given up to 3 s) and runs static teardown. If that has not
+/// finished this long after the output files were closed, the process is ended.
+static constexpr std::chrono::seconds kTeardownTimeout{8};
 
 /// Set by the SIGUSR1 handler; read and cleared by the skip listener.
 static std::atomic<bool> g_skip_reset_requested{false};
@@ -91,7 +97,9 @@ static void print_usage(const char* program) {
     "  " << program << " --dump-config\n";
 }
 
-int main(int argc, char** argv) {
+/// The whole session, from argument parsing to releasing the hardware.
+/// @return Exit status
+static int run_session(int argc, char** argv) {
   // Flush every line immediately so progress (and the last line before any
   // stall) is always visible — important for a long-running, hardware-driven
   // recording loop.
@@ -560,6 +568,7 @@ int main(int argc, char** argv) {
   } catch (const std::exception& e) {
     std::cerr << "Error: staging failed: " << e.what() << "\n";
     print_status("exited");
+    trossen::utils::exit_after_timeout(kTeardownTimeout, 1);
     trossen::hw::ActiveHardwareRegistry::clear();
     return 1;
   }
@@ -676,5 +685,21 @@ int main(int argc, char** argv) {
   trossen::hw::ActiveHardwareRegistry::clear();
 
   print_status("exited");
+  trossen::utils::exit_after_timeout(kTeardownTimeout, 0);
   return 0;
+}
+
+int main(int argc, char** argv) {
+  const int status = run_session(argc, argv);
+  // run_session() has destroyed the SessionManager and released the hardware. A producer
+  // stop() or camera close() that did not return in time is still running on its own
+  // thread inside its driver (the ZED SDK, for a camera). Static teardown of that driver and
+  // of the CUDA runtime would run underneath it, so the process ends without static teardown.
+  const std::size_t running = trossen::utils::abandoned_calls_running();
+  if (running > 0) {
+    std::cerr << "[exit] " + std::to_string(running) + " driver call(s) that did not return "
+                 "in time are still running; ending the process without static teardown\n";
+    trossen::utils::exit_without_teardown(status);
+  }
+  return status;
 }

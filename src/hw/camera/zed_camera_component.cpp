@@ -7,6 +7,7 @@
  * int overload of InputType::setFromSerialNumber() (standard for ZED cameras).
  */
 
+#include <chrono>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -15,10 +16,14 @@
 
 #include "trossen_sdk/hw/camera/zed_camera_component.hpp"
 #include "trossen_sdk/hw/hardware_registry.hpp"
+#include "trossen_sdk/utils/timed_call.hpp"
 
 namespace trossen::hw::camera {
 
 namespace {
+
+/// @brief Longest the destructor waits for sl::Camera::close()
+constexpr std::chrono::seconds kCloseTimeout{3};
 
 /// @brief One eye's intrinsics: focal lengths and principal point in pixels, the
 ///        distortion coefficients, fields of view in degrees, and the image size
@@ -115,10 +120,24 @@ sl::RESOLUTION ZedCameraComponent::parse_resolution(const std::string& res_str) 
 // ─────────────────────────────────────────────────────────────
 
 ZedCameraComponent::~ZedCameraComponent() {
-  if (camera_ && camera_->isOpened()) {
-    camera_->close();
-    std::cout << "[ZedCameraComponent] Closed camera " << get_identifier()
-              << " (S/N " << serial_number_ << ")\n";
+  if (!camera_) return;
+  // close() can block indefinitely on a camera that has failed (its Argus session lost, or
+  // the SDK rebooting it). It runs on its own thread holding a reference to the camera, and
+  // after kCloseTimeout the component is destroyed without it; the thread then ends when
+  // close() returns or when the process exits.
+  const std::string id = get_identifier();
+  const std::string serial = serial_number_;
+  const bool closed = utils::call_with_timeout([camera = camera_, id, serial]() {
+    if (!camera->isOpened()) return;
+    camera->close();
+    std::cout << "[ZedCameraComponent] Closed camera " + id + " (S/N " + serial + ")\n"
+              << std::flush;
+  }, kCloseTimeout);
+  if (!closed) {
+    std::cerr << "[ZedCameraComponent] Camera " + id + " (S/N " + serial +
+                 "): close() did not return within " + std::to_string(kCloseTimeout.count()) +
+                 " s; leaving it on its own thread\n"
+              << std::flush;
   }
 }
 

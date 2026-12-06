@@ -17,6 +17,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
@@ -252,11 +253,14 @@ void ZedPushProducer::stop() {
     push_thread_.join();
   }
 
-  std::cout << "[ZedPushProducer] Stopped push thread for stream '"
-            << cfg_.stream_id << "'. produced=" << stats_.produced
-            << " dropped=" << stats_.dropped;
-  if (cfg_.capture_right) std::cout << " unpaired=" << unpaired_;
-  std::cout << std::endl;
+  // One write for the whole line: the SessionManager stops producers concurrently, and
+  // separate writes from several producers interleave mid-line.
+  std::ostringstream line;
+  line << "[ZedPushProducer] Stopped push thread for stream '" << cfg_.stream_id
+       << "'. produced=" << stats_.produced << " dropped=" << stats_.dropped;
+  if (cfg_.capture_right) line << " unpaired=" << unpaired_;
+  line << '\n';
+  std::cout << line.str() << std::flush;
 }
 
 // ─────────────────────────────────────────────────────────────

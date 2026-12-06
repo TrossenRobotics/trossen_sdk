@@ -103,4 +103,38 @@ bool perform_sanity_check(
  */
 bool interruptible_sleep(std::chrono::duration<double> duration);
 
+/**
+ * @brief End the process with @p code without running any more destructors
+ *
+ * Flushes std::cout, std::cerr and C stdio, waits up to @p log_timeout for LogCapture (when
+ * installed) to copy that output to the original streams and the session log, then calls
+ * std::_Exit(). Destructors of objects still on the stack and of static objects do not run.
+ *
+ * For an application that has closed its output files while a thread is still blocked
+ * inside a driver call (abandoned_calls_running() > 0): a normal exit would run the
+ * driver's and the CUDA runtime's static destructors while that thread is inside them,
+ * which can block or crash.
+ *
+ * @param code Exit status
+ * @param log_timeout Longest wait for LogCapture
+ */
+[[noreturn]] void exit_without_teardown(
+  int code, std::chrono::milliseconds log_timeout = std::chrono::milliseconds(1000));
+
+/**
+ * @brief Start a thread that ends the process with @p code if it is still running
+ *        @p timeout from now
+ *
+ * Call once the output files are closed, before the destructors and static teardown that
+ * run when main() returns: if one of them blocks, for example a camera close() that waits
+ * on a failed camera, the process still ends. When the timeout passes the thread writes one
+ * line to stderr, flushes stdout and stderr unless another thread holds their lock, waits up
+ * to 500 ms for LogCapture, and calls std::_Exit(). A process that ends sooner ends the
+ * thread with it.
+ *
+ * @param timeout Time from now after which the process is ended
+ * @param code Exit status to end it with
+ */
+void exit_after_timeout(std::chrono::duration<double> timeout, int code);
+
 }  // namespace trossen::utils

@@ -21,6 +21,7 @@
 #include "trossen_sdk/runtime/session_manager.hpp"
 #include "trossen_sdk/utils/app_utils.hpp"
 #include "trossen_sdk/utils/keyboard_input_utils.hpp"
+#include "trossen_sdk/utils/timed_call.hpp"
 
 namespace trossen::runtime {
 
@@ -211,7 +212,8 @@ void SessionManager::shutdown() {
   shutdown_called_ = true;
 
   // Observers stop here, not at episode boundaries. Producers have already stopped
-  // emitting via stop_episode(), so no in-flight offer() can race.
+  // emitting via stop_episode(); an abandoned producer's emit callback drops its records,
+  // and an offer() that still lands returns early once the observer is stopped.
   for (auto& obs : observers_) {
     if (obs) {
       obs->stop();
@@ -269,7 +271,11 @@ void SessionManager::add_push_producer(std::shared_ptr<hw::PushProducer> produce
       "Cannot add push producers while episode is active. Add before start_episode().");
   }
 
-  push_producer_entries_.push_back(PushProducerEntry{.producer = std::move(producer)});
+  const auto meta = producer->metadata();
+  std::string name = meta && !meta->id.empty() ?
+    meta->id : "push producer " + std::to_string(push_producer_entries_.size());
+  push_producer_entries_.push_back(
+    PushProducerEntry{.producer = std::move(producer), .name = std::move(name)});
 }
 
 void SessionManager::add_teleop(std::shared_ptr<hw::teleop::TeleopController> controller) {
@@ -332,6 +338,16 @@ bool SessionManager::start_episode() {
   if (episode_active_) {
     std::cerr << "Episode already active. Call stop_episode() first." << std::endl;
     return false;
+  }
+  // An abandoned producer's stop() is still running, so it cannot be started again, and an
+  // episode without it would silently lack its streams.
+  for (const auto& ppe : push_producer_entries_) {
+    if (ppe.abandoned) {
+      std::cerr << "SessionManager::start_episode() refused: push producer '" << ppe.name
+                << "' did not stop at the end of an earlier episode; restart the process to "
+                << "record again." << std::endl;
+      return false;
+    }
   }
   // Make sure stats_emitted_ is reset for new episode
   stats_emitted_.store(false);
@@ -423,9 +439,7 @@ bool SessionManager::start_episode() {
 
   // Helper to tear down push producers, sink, and backend on early abort
   auto cleanup_and_abort = [&]() -> bool {
-    for (const auto& ppe : push_producer_entries_) {
-      ppe.producer->stop();
-    }
+    stop_push_producers_();
     current_sink_->stop();
     current_sink_.reset();
     current_backend_.reset();
@@ -467,10 +481,12 @@ bool SessionManager::start_episode() {
   // Counts left from the previous episode's last report window would inflate this
   // episode's first rates.
   stream_rates_->take();
-  for (const auto& ppe : push_producer_entries_) {
+  for (auto& ppe : push_producer_entries_) {
+    ppe.emitting = std::make_shared<std::atomic<bool>>(true);
     bool started = ppe.producer->start(
-      [sink_shared, rates = stream_rates_, observers_snapshot](
+      [sink_shared, rates = stream_rates_, observers_snapshot, emitting = ppe.emitting](
         std::shared_ptr<data::RecordBase> rec) {
+        if (!emitting->load(std::memory_order_acquire)) return;
         fan_out_record_(sink_shared.get(), rates.get(), observers_snapshot, std::move(rec));
       });
     if (!started) {
@@ -627,9 +643,7 @@ void SessionManager::teardown_episode(bool discard) {
   }
 
   // Stop push producers first (they push to the sink; must stop before draining)
-  for (const auto& ppe : push_producer_entries_) {
-    ppe.producer->stop();
-  }
+  stop_push_producers_();
 
   // Stop scheduler - prevent new records from being generated
   if (scheduler_) {
@@ -750,6 +764,40 @@ void SessionManager::teardown_episode(bool discard) {
       }
     }
   }
+}
+
+void SessionManager::stop_push_producers_() {
+  const double timeout_s = cfg_->push_producer_stop_timeout;
+  if (timeout_s <= 0.0) {
+    for (const auto& ppe : push_producer_entries_) {
+      if (!ppe.abandoned) ppe.producer->stop();
+    }
+    return;
+  }
+
+  // Each stop() runs on its own thread, so a producer blocked inside a driver call (a ZED
+  // grab() on a failed camera can block indefinitely) holds up neither the others nor the
+  // episode's close, and all of them together wait one timeout at most. Each thread holds a
+  // reference to its producer, so an abandoned producer stays alive until its stop() returns.
+  const auto deadline = std::chrono::steady_clock::now() +
+    std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+      std::chrono::duration<double>(timeout_s));
+  std::vector<std::pair<PushProducerEntry*, std::unique_ptr<utils::TimedCall>>> stops;
+  for (auto& ppe : push_producer_entries_) {
+    if (ppe.abandoned) continue;
+    stops.emplace_back(&ppe, std::make_unique<utils::TimedCall>(
+      [producer = ppe.producer]() { producer->stop(); }));
+  }
+  for (auto& [ppe, stop] : stops) {
+    if (stop->wait_until(deadline)) continue;
+    ppe->abandoned = true;
+    if (ppe->emitting) ppe->emitting->store(false, std::memory_order_release);
+    std::ostringstream line;
+    line << "\n[session] push producer '" << ppe->name << "' did not stop within " << timeout_s
+         << " s; leaving its thread running and closing the episode without it.\n";
+    std::cerr << line.str() << std::flush;
+  }
+  // Destroying stops joins the threads whose stop() returned and detaches the others.
 }
 
 void SessionManager::discard_last_episode() {

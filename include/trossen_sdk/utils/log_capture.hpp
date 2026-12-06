@@ -6,6 +6,9 @@
 #ifndef TROSSEN_SDK__UTILS__LOG_CAPTURE_HPP_
 #define TROSSEN_SDK__UTILS__LOG_CAPTURE_HPP_
 
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -78,10 +81,35 @@ public:
   /// @brief Stop receiving lines; returns once no call to the callback is running
   void unsubscribe(int id);
 
+  /**
+   * @brief Wait until the capture threads have handled everything already written to the
+   *        stdout and stderr file descriptors
+   *
+   * Handled means copied to the original stream, appended to the session log and passed to
+   * the subscribers (a line without its newline yet is only copied). Takes no lock, so it
+   * can run while another thread is blocked anywhere in the process. Output still in a
+   * stdio or iostream buffer is not written to the descriptors: flush those first.
+   *
+   * @param timeout Longest time to wait
+   * @return true if nothing written so far is left to handle, or capture is not installed
+   */
+  bool drain(std::chrono::milliseconds timeout);
+
 private:
+  /// @brief One redirected stream, as its capture thread reads it
+  struct Reader {
+    /// @brief Read end of the pipe the stream writes to; -1 before install()
+    std::atomic<int> pipe_fd{-1};
+    /// @brief Set from just before a read() until the bytes read have been handled
+    std::atomic<bool> busy{false};
+  };
+
   LogCapture() = default;
-  void read_loop(int pipe_fd, int original_fd, data::LogStream stream);
+  void read_loop(Reader& reader, int original_fd, data::LogStream stream);
   void dispatch(LogLine line);
+
+  /// @brief Stdout's reader, then stderr's
+  std::array<Reader, 2> readers_;
 
   mutable std::mutex mutex_;
   bool installed_{false};

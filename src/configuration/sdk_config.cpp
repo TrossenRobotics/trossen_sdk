@@ -188,6 +188,7 @@ void SdkConfig::populate_global_config() const {
     }
     sm["stream_rates_interval"] = session.stream_rates_interval;
     sm["camera_stall_timeout"] = session.camera_stall_timeout;
+    sm["push_producer_stop_timeout"] = session.push_producer_stop_timeout;
     gc_json["session_manager"] = sm;
   }
 
