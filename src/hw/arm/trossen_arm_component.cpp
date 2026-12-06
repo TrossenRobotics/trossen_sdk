@@ -77,45 +77,42 @@ struct EndEffectorEntry {
 // qualified name is trossen_arm::StandardEndEffector.
 using SEE = trossen_arm::StandardEndEffector;
 
-/// Rivet hardware, from trossen_arm 1.15: a compliant follower gripper carrying a wrist ZED X
-/// Nano, and the Glide leaders' trigger grippers. They set the mass, inertia and gripper geometry
-/// the controller uses, so a Glide must not be configured as wxai_v0_leader. Detected from the
-/// driver's own types, since release packages install no version header: against an older
-/// driver the list is empty and those names are rejected as unknown.
-template <typename E>
-std::vector<EndEffectorEntry> rivet_end_effectors() {
-  if constexpr (requires {
-                  &E::pro_follower_compliant_zed_x_nano;
-                  &E::glide_left_trigger;
-                  &E::glide_right_trigger;
-                }) {
-    return {
-      {"pro_follower_compliant_zed_x_nano", &E::pro_follower_compliant_zed_x_nano, false, true},
-      {"glide_left_trigger",  &E::glide_left_trigger,  true, true},
-      {"glide_right_trigger", &E::glide_right_trigger, true, true},
-    };
-  } else {
-    return {};
+// Adds one entry when the installed driver defines that end effector. libtrossen_arm adds and
+// drops names between releases (1.15 has no core_* or pro_* base/leader/follower, 1.11 has no
+// Glide triggers) and installs no version header to test, so each name is checked against the
+// driver's own type. Inside a template the false branch is discarded, so a missing name is
+// simply not offered: configuring with it fails with the list of names this driver has.
+#define TROSSEN_SDK_END_EFFECTOR(NAME, IS_LEADER, HAS_GRIPPER)              \
+  if constexpr (requires { &E::NAME; }) {                                   \
+    entries.push_back({#NAME, &E::NAME, IS_LEADER, HAS_GRIPPER});           \
   }
+
+template <typename E>
+std::vector<EndEffectorEntry> available_end_effectors() {
+  std::vector<EndEffectorEntry> entries;
+  TROSSEN_SDK_END_EFFECTOR(wxai_v0_base,     false, true)
+  TROSSEN_SDK_END_EFFECTOR(wxai_v0_leader,   true,  true)
+  TROSSEN_SDK_END_EFFECTOR(wxai_v0_follower, false, true)
+  TROSSEN_SDK_END_EFFECTOR(vxai_v0_base,     false, true)
+  TROSSEN_SDK_END_EFFECTOR(no_gripper,       false, false)
+  TROSSEN_SDK_END_EFFECTOR(core_base,        false, true)
+  TROSSEN_SDK_END_EFFECTOR(core_leader,      true,  true)
+  TROSSEN_SDK_END_EFFECTOR(core_follower,    false, true)
+  TROSSEN_SDK_END_EFFECTOR(pro_base,         false, true)
+  TROSSEN_SDK_END_EFFECTOR(pro_leader,       true,  true)
+  TROSSEN_SDK_END_EFFECTOR(pro_follower,     false, true)
+  // Rivet hardware, from trossen_arm 1.15: a compliant follower gripper carrying a wrist
+  // ZED X Nano, and the Glide leaders' trigger grippers. They set the mass, inertia and gripper
+  // geometry the controller uses, so a Glide must not be configured as wxai_v0_leader.
+  TROSSEN_SDK_END_EFFECTOR(pro_follower_compliant_zed_x_nano, false, true)
+  TROSSEN_SDK_END_EFFECTOR(glide_left_trigger,  true, true)
+  TROSSEN_SDK_END_EFFECTOR(glide_right_trigger, true, true)
+  return entries;
 }
 
-const std::vector<EndEffectorEntry> kEndEffectors = [] {
-  std::vector<EndEffectorEntry> entries = {
-    {"wxai_v0_base",     &SEE::wxai_v0_base,     false, true},
-    {"wxai_v0_leader",   &SEE::wxai_v0_leader,   true, true},
-    {"wxai_v0_follower", &SEE::wxai_v0_follower, false, true},
-    {"vxai_v0_base",     &SEE::vxai_v0_base,     false, true},
-    {"no_gripper",       &SEE::no_gripper,       false, false},
-    {"core_base",     &SEE::core_base,     false, true},
-    {"core_leader",   &SEE::core_leader,   true, true},
-    {"core_follower", &SEE::core_follower, false, true},
-    {"pro_base",      &SEE::pro_base,      false, true},
-    {"pro_leader",    &SEE::pro_leader,    true, true},
-    {"pro_follower",  &SEE::pro_follower,  false, true},
-  };
-  for (const auto& entry : rivet_end_effectors<SEE>()) entries.push_back(entry);
-  return entries;
-}();
+#undef TROSSEN_SDK_END_EFFECTOR
+
+const std::vector<EndEffectorEntry> kEndEffectors = available_end_effectors<SEE>();
 
 const EndEffectorEntry& resolve_end_effector(const std::string& name) {
   for (const auto& entry : kEndEffectors) {
