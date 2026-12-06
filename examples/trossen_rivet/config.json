@@ -168,7 +168,8 @@
         "serial_number": "55325977",
         "resolution": "HD1200",
         "fps": 30,
-        "use_depth": false
+        "use_depth": false,
+        "capture_right": true
       },
       {
         "id": "camera_left",
@@ -288,6 +289,7 @@
     "compression": "",
     "chunk_size_bytes": 4194304,
     "image_encoding": "video",
+    "video_codec": "h265",
     "video_keyframe_interval": 2,
     "video_bitrate_kbps": 18000
   },
