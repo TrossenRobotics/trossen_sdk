@@ -33,6 +33,7 @@
 #include "trossen_sdk/configuration/sdk_config.hpp"
 #include "trossen_sdk/hw/active_hardware_registry.hpp"
 #include "trossen_sdk/hw/arm/trossen_arm_component.hpp"
+#include "trossen_sdk/hw/base/trossen_base_imu_producer.hpp"
 #include "trossen_sdk/hw/hardware_registry.hpp"
 #include "trossen_sdk/hw/session_control/session_control_capable.hpp"
 #include "trossen_sdk/hw/teleop/teleop_capable.hpp"
@@ -246,6 +247,10 @@ int main(int argc, char** argv) {
 
   std::cout << "Creating producers...\n";
 
+  // The base IMU producer emits at the IMU's own rate. The record-count check
+  // after each episode leaves its records out.
+  std::vector<std::shared_ptr<trossen::hw::base::TrossenBaseImuProducer>> base_imu_producers;
+
   // One producer per entry in the producers list
   for (const auto& prod_cfg : cfg.producers) {
     const auto period =
@@ -267,6 +272,16 @@ int main(int argc, char** argv) {
       mgr.add_producer(prod, period);
       std::cout << "  [ok] Component producer [" << prod_cfg.stream_id << "] (type="
                 << prod_cfg.type << ", " << prod_cfg.poll_rate_hz << " Hz)\n";
+    } else if (base_component && prod_cfg.hardware_id == base_id &&
+               trossen::runtime::PushProducerRegistry::is_registered(prod_cfg.type)) {
+      auto prod = trossen::runtime::PushProducerRegistry::create(
+        prod_cfg.type, base_component, prod_cfg.to_registry_json());
+      mgr.add_push_producer(prod);
+      if (auto imu = std::dynamic_pointer_cast<trossen::hw::base::TrossenBaseImuProducer>(prod)) {
+        base_imu_producers.push_back(imu);
+      }
+      std::cout << "  [ok] Base producer (push) [" << prod_cfg.stream_id << "] (type="
+                << prod_cfg.type << ")\n";
     } else if (base_component && prod_cfg.hardware_id == base_id) {
       auto prod = trossen::runtime::ProducerRegistry::create(
         prod_cfg.type, base_component, prod_cfg.to_registry_json());
@@ -397,7 +412,9 @@ int main(int argc, char** argv) {
   // extra producer and fails the check on a healthy episode.
   int joint_rate_streams = 0;
   for (const auto& p : cfg.producers) {
-    if (!camera_cfg_map.count(p.hardware_id)) ++joint_rate_streams;
+    if (camera_cfg_map.count(p.hardware_id)) continue;
+    if (trossen::runtime::PushProducerRegistry::is_registered(p.type)) continue;
+    ++joint_rate_streams;
   }
 
   // After each episode: print a summary and run sanity checks. (Teleop reset and
@@ -414,7 +431,13 @@ int main(int argc, char** argv) {
       5.0,
       depth_cameras
     };
-    perform_sanity_check(stats.current_episode_index, stats.records_written_current, sanity_cfg);
+    // The push producers have stopped by the time this callback runs.
+    uint64_t imu_records = 0;
+    for (const auto& imu : base_imu_producers) imu_records += imu->episode_records();
+    const uint64_t rate_checked_records =
+      stats.records_written_current > imu_records
+        ? stats.records_written_current - imu_records : 0;
+    perform_sanity_check(stats.current_episode_index, rate_checked_records, sanity_cfg);
   });
 
   // Shutdown: the SessionManager stops teleop and returns those arms to rest.

@@ -152,6 +152,53 @@ struct Odometry2DRecord : public RecordBase {
 };
 
 /**
+ * @brief One sample from an inertial measurement unit.
+ *
+ * The motion fields follow ROS sensor_msgs/Imu and are in the sensor's frame.
+ * `ts.device` holds the sample time the device reported, and `ts.realtime` and
+ * `ts.monotonic` the time the host received it.
+ */
+struct ImuRecord : public RecordBase {
+  /// @brief Orientation quaternion, x component
+  double orientation_x{0.0};
+  /// @brief Orientation quaternion, y component
+  double orientation_y{0.0};
+  /// @brief Orientation quaternion, z component
+  double orientation_z{0.0};
+  /// @brief Orientation quaternion, w component
+  double orientation_w{1.0};
+
+  /// @brief Angular velocity about x (rad/s)
+  double angular_velocity_x{0.0};
+  /// @brief Angular velocity about y (rad/s)
+  double angular_velocity_y{0.0};
+  /// @brief Angular velocity about z (rad/s)
+  double angular_velocity_z{0.0};
+
+  /// @brief Linear acceleration along x (m/s^2), gravity included
+  double linear_acceleration_x{0.0};
+  /// @brief Linear acceleration along y (m/s^2), gravity included
+  double linear_acceleration_y{0.0};
+  /// @brief Linear acceleration along z (m/s^2), gravity included
+  double linear_acceleration_z{0.0};
+
+  /// @brief Sequence number the device gave this sample. A gap means samples
+  ///        were lost before they reached the host.
+  uint32_t device_sequence{0};
+
+  /// @brief Sample time on the device's own clock, in microseconds. Its width
+  ///        and wrap period depend on the device.
+  uint64_t device_time_us{0};
+
+  /// @brief Sample period the device measured, in microseconds. 0 if the
+  ///        device does not report it.
+  uint32_t sample_period_us{0};
+
+  /// @brief Samples the device has dropped since it started
+  uint32_t device_dropped{0};
+};
+
+/**
  * @brief Image frame payload.
  */
 struct ImageRecord : public RecordBase {

@@ -192,6 +192,7 @@ if(TROSSEN_ENABLE_RIVET)
   target_sources(trossen_sdk PRIVATE
     src/hw/base/trossen_base_component.cpp
     src/hw/base/trossen_base_producer.cpp
+    src/hw/base/trossen_base_imu_producer.cpp
   )
   target_link_libraries(trossen_sdk PUBLIC trossen_base)
 endif()
@@ -399,6 +400,7 @@ set(PROTOBUF_IMPORT_DIRS ${TROSSEN_PROTO_PATH})
 set(TROSSEN_PROTO_FILES
   ${TROSSEN_PROTO_PATH}/JointState.proto
   ${TROSSEN_PROTO_PATH}/Odometry2D.proto
+  ${TROSSEN_PROTO_PATH}/Imu.proto
   ${TROSSEN_PROTO_PATH}/RobotDescription.proto
   ${TROSSEN_PROTO_PATH}/Timestamp.proto
   ${TROSSEN_PROTO_PATH}/CompressedVideo.proto

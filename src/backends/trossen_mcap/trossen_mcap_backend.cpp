@@ -15,6 +15,7 @@
 
 #include "FrameMeta.pb.h"
 #include "JointState.pb.h"
+#include "Imu.pb.h"
 #include "Odometry2D.pb.h"
 #include "nlohmann/json.hpp"
 #include "trossen_sdk/data/record.hpp"
@@ -230,6 +231,9 @@ void TrossenMCAPBackend::close_resources() {
   for (auto& [stream_id, channel] : odometry_2d_channels_) {
     channel.close();
   }
+  for (auto& [stream_id, channel] : imu_channels_) {
+    channel.close();
+  }
   for (auto& [name, channel] : image_channels_) {
     channel.close();
   }
@@ -247,6 +251,7 @@ void TrossenMCAPBackend::close_resources() {
   camera_meta_channels_.clear();
   camera_meta_frame_index_.clear();
   odometry_2d_channels_.clear();
+  imu_channels_.clear();
 
   // Encoders hold per-stream state (reference frames, GOP position), so they
   // must not survive into the next episode: a stream that begins mid-GOP is not
@@ -321,6 +326,11 @@ void TrossenMCAPBackend::write(const data::RecordBase& record) {
     write_odometry_2d_record(*mb);
     return;
   }
+
+  if (auto imu = dynamic_cast<const data::ImuRecord*>(&record)) {
+    write_imu_record(*imu);
+    return;
+  }
 }
 
 void TrossenMCAPBackend::write_batch(std::span<const data::RecordBase* const> records) {
@@ -338,6 +348,10 @@ void TrossenMCAPBackend::write_batch(std::span<const data::RecordBase* const> re
     }
     if (auto mb = dynamic_cast<const data::Odometry2DRecord*>(r)) {
       write_odometry_2d_record(*mb);
+      continue;
+    }
+    if (auto imu = dynamic_cast<const data::ImuRecord*>(r)) {
+      write_imu_record(*imu);
       continue;
     }
   }
@@ -612,6 +626,80 @@ void TrossenMCAPBackend::write_odometry_2d_record(const data::Odometry2DRecord& 
               << foxglove::strerror(st) << "\n";
   } else {
     ++stats_.odometry_2d_written;
+  }
+}
+
+foxglove::RawChannel* TrossenMCAPBackend::ensure_imu_channel(const std::string& stream_id) {
+  auto it = imu_channels_.find(stream_id);
+  if (it != imu_channels_.end()) {
+    return &it->second;
+  }
+
+  foxglove::Schema schema;
+  schema.name = "trossen_sdk.msg.Imu";
+  schema.encoding = "protobuf";
+  schema.data = reinterpret_cast<const std::byte*>(schema_data_imu_.data());
+  schema.data_len = schema_data_imu_.size();
+
+  auto channel_result = foxglove::RawChannel::create(
+    trossen_mcap_defs::imu_topic(stream_id),
+    "protobuf",
+    schema,
+    context_,
+    std::nullopt);
+
+  if (!channel_result.has_value()) {
+    std::cerr << "Failed to create IMU channel for " << stream_id << ": "
+              << foxglove::strerror(channel_result.error()) << "\n";
+    return nullptr;
+  }
+
+  auto [inserted_it, _] = imu_channels_.emplace(
+    stream_id, std::move(channel_result.value()));
+  return &inserted_it->second;
+}
+
+void TrossenMCAPBackend::write_imu_record(const data::ImuRecord& imu) {
+  auto* channel = ensure_imu_channel(imu.id);
+  if (!channel) {
+    return;
+  }
+
+  trossen_sdk::msg::Imu out;
+  fill_timestamp(out.mutable_ts(), imu.ts);
+  out.set_seq(imu.seq);
+
+  out.set_orientation_x(imu.orientation_x);
+  out.set_orientation_y(imu.orientation_y);
+  out.set_orientation_z(imu.orientation_z);
+  out.set_orientation_w(imu.orientation_w);
+
+  out.set_angular_velocity_x(imu.angular_velocity_x);
+  out.set_angular_velocity_y(imu.angular_velocity_y);
+  out.set_angular_velocity_z(imu.angular_velocity_z);
+
+  out.set_linear_acceleration_x(imu.linear_acceleration_x);
+  out.set_linear_acceleration_y(imu.linear_acceleration_y);
+  out.set_linear_acceleration_z(imu.linear_acceleration_z);
+
+  out.set_device_sequence(imu.device_sequence);
+  out.set_device_time_us(imu.device_time_us);
+  out.set_sample_period_us(imu.sample_period_us);
+  out.set_device_dropped(imu.device_dropped);
+
+  std::string payload;
+  out.SerializeToString(&payload);
+
+  auto st = channel->log(
+    reinterpret_cast<const std::byte*>(payload.data()),
+    payload.size(),
+    imu.ts.realtime.to_ns());
+
+  if (st != foxglove::FoxgloveError::Ok) {
+    std::cerr << "Failed to write IMU record for " << imu.id << ": "
+              << foxglove::strerror(st) << "\n";
+  } else {
+    ++stats_.imu_written;
   }
 }
 
@@ -955,6 +1043,8 @@ void TrossenMCAPBackend::register_schemas_once() {
     "trossen_sdk/io/backends/trossen_mcap/proto/JointState.proto");
   schema_data_odom2d_ = build_schema_blob(
     "trossen_sdk/io/backends/trossen_mcap/proto/Odometry2D.proto");
+  schema_data_imu_ = build_schema_blob(
+    "trossen_sdk/io/backends/trossen_mcap/proto/Imu.proto");
   schema_data_frame_meta_ = build_schema_blob(
     "trossen_sdk/io/backends/trossen_mcap/proto/FrameMeta.proto");
 }

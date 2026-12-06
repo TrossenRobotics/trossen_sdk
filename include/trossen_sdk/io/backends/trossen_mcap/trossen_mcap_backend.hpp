@@ -95,6 +95,9 @@ public:
     /// @brief Number of 2D odometry records written
     uint64_t odometry_2d_written{0};
 
+    /// @brief Number of IMU records written
+    uint64_t imu_written{0};
+
     /// @brief Number of image records written
     uint64_t images_written{0};
 
@@ -233,6 +236,14 @@ private:
    * @return Pointer to the channel, or nullptr on failure
    */
   foxglove::RawChannel* ensure_odometry_2d_channel(const std::string& stream_id);
+
+  /**
+   * @brief Ensure the IMU channel exists for a given stream ID
+   *
+   * @param stream_id Stream identifier (e.g., "base_imu")
+   * @return Pointer to the channel, or nullptr on failure
+   */
+  foxglove::RawChannel* ensure_imu_channel(const std::string& stream_id);
 
   /**
    * @brief Ensure the per-frame metadata channel exists for a camera stream
@@ -392,6 +403,13 @@ private:
   void write_odometry_2d_record(const data::Odometry2DRecord& odom);
 
   /**
+   * @brief Write an IMU record
+   *
+   * @param imu IMU record to write
+   */
+  void write_imu_record(const data::ImuRecord& imu);
+
+  /**
    * @brief Register protobuf schemas once
    */
   void register_schemas_once();
@@ -407,6 +425,9 @@ private:
 
   /// @brief Serialised FileDescriptorSet for the Odometry2D protobuf schema
   std::string schema_data_odom2d_;
+
+  /// @brief Serialised FileDescriptorSet for the Imu protobuf schema
+  std::string schema_data_imu_;
 
   /// @brief Serialised FileDescriptorSet for the FrameMeta protobuf schema
   std::string schema_data_frame_meta_;
@@ -447,6 +468,9 @@ private:
 
   /// @brief Map of 2D odometry channels by stream ID
   std::unordered_map<std::string, foxglove::RawChannel> odometry_2d_channels_;
+
+  /// @brief Map of IMU channels by stream ID
+  std::unordered_map<std::string, foxglove::RawChannel> imu_channels_;
 
   /// @brief Statistics about written records
   Stats stats_{};

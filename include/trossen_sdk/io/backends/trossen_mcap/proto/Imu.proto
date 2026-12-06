@@ -1,0 +1,45 @@
+syntax = "proto3";
+package trossen_sdk.msg;
+
+import "Timestamp.proto";
+
+// One inertial measurement unit sample. The motion fields follow
+// sensor_msgs/Imu and are in the sensor's frame. Foxglove has no built-in IMU
+// schema.
+message Imu {
+  // Timestamps of the sample: ts.device is the sample time the device
+  // reported, and ts.realtime and ts.monotonic the time the host received it.
+  trossen_sdk.Timestamp ts = 1;
+
+  // Sequence number of the record within this stream
+  uint64 seq = 2;
+
+  // Orientation quaternion
+  double orientation_x = 3;
+  double orientation_y = 4;
+  double orientation_z = 5;
+  double orientation_w = 6;
+
+  // Angular velocity (rad/s)
+  double angular_velocity_x = 7;
+  double angular_velocity_y = 8;
+  double angular_velocity_z = 9;
+
+  // Linear acceleration (m/s^2), gravity included
+  double linear_acceleration_x = 10;
+  double linear_acceleration_y = 11;
+  double linear_acceleration_z = 12;
+
+  // Sequence number the device gave this sample. A gap means samples were lost
+  // before they reached the host.
+  uint32 device_sequence = 13;
+
+  // Sample time on the device's own clock, in microseconds
+  uint64 device_time_us = 14;
+
+  // Sample period the device measured, in microseconds; 0 if not reported
+  uint32 sample_period_us = 15;
+
+  // Samples the device has dropped since it started
+  uint32 device_dropped = 16;
+}

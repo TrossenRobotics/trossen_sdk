@@ -288,6 +288,23 @@ PYBIND11_MODULE(trossen_sdk, m) {
     .def_readwrite("pose", &Odometry2DRecord::pose)
     .def_readwrite("twist", &Odometry2DRecord::twist);
 
+  py::class_<ImuRecord, RecordBase, std::shared_ptr<ImuRecord>>(m, "ImuRecord")
+    .def(py::init<>())
+    .def_readwrite("orientation_x", &ImuRecord::orientation_x)
+    .def_readwrite("orientation_y", &ImuRecord::orientation_y)
+    .def_readwrite("orientation_z", &ImuRecord::orientation_z)
+    .def_readwrite("orientation_w", &ImuRecord::orientation_w)
+    .def_readwrite("angular_velocity_x", &ImuRecord::angular_velocity_x)
+    .def_readwrite("angular_velocity_y", &ImuRecord::angular_velocity_y)
+    .def_readwrite("angular_velocity_z", &ImuRecord::angular_velocity_z)
+    .def_readwrite("linear_acceleration_x", &ImuRecord::linear_acceleration_x)
+    .def_readwrite("linear_acceleration_y", &ImuRecord::linear_acceleration_y)
+    .def_readwrite("linear_acceleration_z", &ImuRecord::linear_acceleration_z)
+    .def_readwrite("device_sequence", &ImuRecord::device_sequence)
+    .def_readwrite("device_time_us", &ImuRecord::device_time_us)
+    .def_readwrite("sample_period_us", &ImuRecord::sample_period_us)
+    .def_readwrite("device_dropped", &ImuRecord::device_dropped);
+
   py::class_<ImageRecord, RecordBase, std::shared_ptr<ImageRecord>>(
       m, "ImageRecord")
     .def(py::init<>())
@@ -440,6 +457,8 @@ PYBIND11_MODULE(trossen_sdk, m) {
                   &backends::TrossenMCAPBackend::Stats::joint_states_written)
     .def_readonly("odometry_2d_written",
                   &backends::TrossenMCAPBackend::Stats::odometry_2d_written)
+    .def_readonly("imu_written",
+                  &backends::TrossenMCAPBackend::Stats::imu_written)
     .def_readonly("images_written",
                   &backends::TrossenMCAPBackend::Stats::images_written)
     .def_readonly("depth_images_written",

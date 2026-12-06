@@ -545,3 +545,66 @@ TEST_F(TrossenMCAPBackendTest, LiftVelocityReachesTheFile) {
   EXPECT_NE(contents.find(expected), std::string::npos)
     << "serialised Odometry2D message does not carry lift_velocity=" << kLift;
 }
+
+// Writes one IMU record and checks the .mcap holds the Imu schema and the
+// serialised acceleration value.
+TEST_F(TrossenMCAPBackendTest, ImuRecordReachesTheFile) {
+  auto cfg = trossen::configuration::GlobalConfig::instance()
+               .get_as<trossen::configuration::TrossenMCAPBackendConfig>(
+                 "trossen_mcap_backend");
+  ASSERT_NE(cfg, nullptr);
+  RootDatasetRestorer restorer{cfg.get(), cfg->root, cfg->dataset_id};
+  const std::string saved_compression = cfg->compression;
+
+  cfg->root = std::filesystem::temp_directory_path().string();
+  cfg->dataset_id = "imu_record_test";
+  // Uncompressed, so the payload bytes can be searched for directly.
+  cfg->compression = "";
+
+  const auto episode_dir = std::filesystem::path(cfg->root) / cfg->dataset_id;
+  std::filesystem::remove_all(episode_dir);
+
+  auto backend = BackendRegistry::create("trossen_mcap");
+  ASSERT_NE(backend, nullptr);
+  ASSERT_TRUE(backend->open());
+
+  // A value with no zero bytes in its IEEE-754 encoding, so the byte pattern
+  // searched for below cannot match padding or an unset field.
+  constexpr double kAccelZ = 9.8123456789;
+  trossen::data::ImuRecord rec;
+  rec.id = "base_imu";
+  rec.linear_acceleration_z = kAccelZ;
+  rec.device_sequence = 1234;
+  backend->write(rec);
+
+  auto* mcap = dynamic_cast<trossen::io::backends::TrossenMCAPBackend*>(backend.get());
+  ASSERT_NE(mcap, nullptr);
+  EXPECT_EQ(mcap->stats().imu_written, 1u);
+
+  backend->close();
+  cfg->compression = saved_compression;
+
+  std::filesystem::path mcap_path;
+  for (const auto& entry : std::filesystem::directory_iterator(episode_dir)) {
+    if (entry.is_regular_file() && entry.path().extension() == ".mcap") {
+      mcap_path = entry.path();
+    }
+  }
+  ASSERT_FALSE(mcap_path.empty()) << "No .mcap file was written";
+
+  std::ifstream mcap_file(mcap_path, std::ios::binary);
+  const std::string contents(
+    (std::istreambuf_iterator<char>(mcap_file)), std::istreambuf_iterator<char>());
+
+  EXPECT_NE(contents.find("trossen_sdk.msg.Imu"), std::string::npos)
+    << "the .mcap has no Imu schema";
+  EXPECT_NE(contents.find("base_imu/imu"), std::string::npos)
+    << "the .mcap has no base_imu/imu topic";
+
+  // proto3 field 12, wire type 1 (64-bit) => tag byte 0x61, then the double
+  // little-endian.
+  std::string expected(1, '\x61');
+  expected.append(reinterpret_cast<const char*>(&kAccelZ), sizeof(kAccelZ));
+  EXPECT_NE(contents.find(expected), std::string::npos)
+    << "serialised Imu message does not carry linear_acceleration_z=" << kAccelZ;
+}

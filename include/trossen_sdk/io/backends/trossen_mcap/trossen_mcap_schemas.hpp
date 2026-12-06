@@ -30,6 +30,9 @@ inline constexpr char kJointStateTopicSuffix[] = "/joints/state";
 /// @brief Suffix a stream id carries when the topic holds its planar odometry.
 inline constexpr char kOdometry2DTopicSuffix[] = "/odom/state";
 
+/// @brief Suffix a stream id carries when the topic holds its IMU samples.
+inline constexpr char kImuTopicSuffix[] = "/imu";
+
 /// @brief Substring marking a stream id as a teleoperation leader arm.
 inline constexpr char kLeaderStreamToken[] = "leader";
 
@@ -80,6 +83,16 @@ inline std::string joint_state_topic(const std::string& robot_name) {
  */
 inline std::string odometry_2d_topic(const std::string& stream_id) {
   return stream_id + kOdometry2DTopicSuffix;
+}
+
+/**
+ * @brief Get topic name for an IMU stream
+ *
+ * @param stream_id Stream identifier (e.g., "base_imu")
+ * @return Topic name for the IMU stream
+ */
+inline std::string imu_topic(const std::string& stream_id) {
+  return stream_id + kImuTopicSuffix;
 }
 
 }  // namespace trossen::trossen_mcap_defs

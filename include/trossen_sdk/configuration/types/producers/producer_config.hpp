@@ -69,11 +69,13 @@ struct ProducerConfig {
     return c;
   }
 
-  /// @brief Build JSON for ProducerRegistry::create() - arm and mobile-base producers
+  /// @brief Build JSON for ProducerRegistry::create() - arm and mobile-base producers.
+  ///        `poll_rate_hz` is for push producers, which run their own polling thread.
   nlohmann::json to_registry_json() const {
     return nlohmann::json{
       {"stream_id",       stream_id},
-      {"use_device_time", use_device_time}
+      {"use_device_time", use_device_time},
+      {"poll_rate_hz",    poll_rate_hz}
     };
   }
 

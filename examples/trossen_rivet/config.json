@@ -252,6 +252,12 @@
       "use_device_time": false
     },
     {
+      "type": "trossen_base_imu",
+      "hardware_id": "trossen_base",
+      "stream_id": "trossen_base_imu",
+      "poll_rate_hz": 100.0
+    },
+    {
       "type": "zed_camera",
       "hardware_id": "camera_main",
       "stream_id": "camera_main",
