@@ -17,10 +17,15 @@
  * for the same rig without the base.
  */
 
+#include <atomic>
 #include <chrono>
+#include <csignal>
+#include <ctime>
 #include <filesystem>
+#include <future>
 #include <iostream>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -34,6 +39,7 @@
 #include "trossen_sdk/hw/active_hardware_registry.hpp"
 #include "trossen_sdk/hw/arm/trossen_arm_component.hpp"
 #include "trossen_sdk/hw/base/trossen_base_imu_producer.hpp"
+#include "trossen_sdk/hw/host/log_producer.hpp"
 #include "trossen_sdk/hw/hardware_registry.hpp"
 #include "trossen_sdk/hw/session_control/session_control_capable.hpp"
 #include "trossen_sdk/hw/teleop/teleop_capable.hpp"
@@ -42,8 +48,27 @@
 #include "trossen_sdk/runtime/producer_registry.hpp"
 #include "trossen_sdk/runtime/push_producer_registry.hpp"
 #include "trossen_sdk/runtime/session_manager.hpp"
+#include "trossen_sdk/utils/log_capture.hpp"
 
 #include "trossen_sdk/utils/app_utils.hpp"
+
+/// Set by the SIGUSR1 handler; read and cleared by the skip listener.
+static std::atomic<bool> g_skip_reset_requested{false};
+static_assert(std::atomic<bool>::is_always_lock_free,
+              "the SIGUSR1 handler may only touch a lock-free atomic");
+
+/// SIGUSR1 handler: only stores a flag, which is async-signal-safe.
+static void on_skip_signal(int) { g_skip_reset_requested.store(true); }
+
+/// Print one line for an operator screen to follow: "[status] <local time> <text>".
+static void print_status(const std::string& text) {
+  const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+  std::tm local{};
+  localtime_r(&now, &local);
+  char stamp[32];
+  std::strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &local);
+  std::cout << "[status] " << stamp << " " << text << "\n";
+}
 
 static void print_usage(const char* program) {
   std::cout <<
@@ -55,6 +80,8 @@ static void print_usage(const char* program) {
     "  --set KEY=VALUE    Override a config value using dot notation (repeatable)\n"
     "  --dump-config      Print merged config as JSON and exit\n"
     "  --help             Show this help and exit\n"
+    "\n"
+    "SIGUSR1 ends a reset early, as the Glide 'start' button does.\n"
     "\n"
     "Examples:\n"
     "  " << program << "\n"
@@ -69,6 +96,16 @@ int main(int argc, char** argv) {
   // stall) is always visible — important for a long-running, hardware-driven
   // recording loop.
   std::cout << std::unitbuf;
+
+  // SIGUSR1 (skip the reset) only sets a flag. A handler, not a blocked mask:
+  // libraries start threads before main() runs, and the signal may land on any of
+  // them; without a handler its default action ends the process. SA_RESTART keeps
+  // interrupted system calls running.
+  struct sigaction skip_action {};
+  skip_action.sa_handler = on_skip_signal;
+  sigemptyset(&skip_action.sa_mask);
+  skip_action.sa_flags = SA_RESTART;
+  sigaction(SIGUSR1, &skip_action, nullptr);
 
   trossen::configuration::CliParser cli(argc, argv);
 
@@ -105,8 +142,22 @@ int main(int argc, char** argv) {
 
   const std::string root = cfg.mcap_backend.root;
 
-  // Derive per-type rates from the producer list
-  float joint_rate_hz = 30.0f;
+  // Capture every line the process prints, from here on, into a session log in the
+  // dataset folder, before any hardware connects so startup errors are kept too.
+  // A log_capture producer also records the lines into each episode.
+  {
+    const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    std::tm utc{};
+    gmtime_r(&now, &utc);
+    char stamp[32];
+    std::strftime(stamp, sizeof(stamp), "%Y%m%dT%H%M%SZ", &utc);
+    const std::filesystem::path session_log = std::filesystem::path(root) /
+      cfg.mcap_backend.dataset_id / (std::string("session_") + stamp + ".log");
+    trossen::utils::LogCapture::instance().install(session_log);
+    std::cout << "Session log:          " << session_log.string() << "\n";
+  }
+
+  // Derive the camera rate from the producer list
   float camera_fps = 30.0f;
   for (const auto& p : cfg.producers) {
     if (p.type == "zed_camera" || p.type == "realsense_camera" ||
@@ -250,6 +301,8 @@ int main(int argc, char** argv) {
   // The base IMU producer emits at the IMU's own rate. The record-count check
   // after each episode leaves its records out.
   std::vector<std::shared_ptr<trossen::hw::base::TrossenBaseImuProducer>> base_imu_producers;
+  // Log records arrive whenever the process prints, so the check leaves them out too.
+  std::vector<std::shared_ptr<trossen::hw::host::LogProducer>> log_producers;
 
   // One producer per entry in the producers list
   for (const auto& prod_cfg : cfg.producers) {
@@ -308,6 +361,27 @@ int main(int argc, char** argv) {
                   << prod_cfg.poll_rate_hz << " Hz, "
                   << cam->width << "x" << cam->height << ")\n";
       }
+    } else if (prod_cfg.hardware_id.empty() &&
+               trossen::runtime::PushProducerRegistry::is_registered(prod_cfg.type)) {
+      auto prod = trossen::runtime::PushProducerRegistry::create(
+        prod_cfg.type, nullptr, prod_cfg.to_registry_json());
+      mgr.add_push_producer(prod);
+      if (auto log = std::dynamic_pointer_cast<trossen::hw::host::LogProducer>(prod)) {
+        log_producers.push_back(log);
+      }
+      std::cout << "  [ok] Producer (push) [" << prod_cfg.stream_id << "] (type="
+                << prod_cfg.type << ")\n";
+    } else if (prod_cfg.hardware_id.empty()) {
+      auto prod = trossen::runtime::ProducerRegistry::create(
+        prod_cfg.type, nullptr, prod_cfg.to_registry_json());
+      mgr.add_producer(prod, period);
+      std::cout << "  [ok] Producer [" << prod_cfg.stream_id << "] (type=" << prod_cfg.type
+                << ", " << prod_cfg.poll_rate_hz << " Hz)\n";
+    } else {
+      throw std::invalid_argument(
+        "trossen_rivet: producer '" + prod_cfg.stream_id + "' names hardware_id '" +
+        prod_cfg.hardware_id + "', which no hardware entry defines; fix the id or remove "
+        "the producer");
     }
   }
 
@@ -410,14 +484,14 @@ int main(int argc, char** argv) {
     camera_streams += cam.extra.value("capture_right", false) ? 2 : 1;
   }
 
-  // Every non-camera producer polls at the joint rate: the arms, and also the
-  // base and the vacuum. Counting only the arms under-expects by one stream per
-  // extra producer and fails the check on a healthy episode.
-  int joint_rate_streams = 0;
+  // Every polled non-camera producer emits at its own poll rate. The check
+  // multiplies one rate by a stream count, so it is given their summed rate as a
+  // single stream.
+  float polled_records_per_s = 0.0f;
   for (const auto& p : cfg.producers) {
     if (camera_cfg_map.count(p.hardware_id)) continue;
     if (trossen::runtime::PushProducerRegistry::is_registered(p.type)) continue;
-    ++joint_rate_streams;
+    polled_records_per_s += p.poll_rate_hz;
   }
 
   // After each episode: print a summary and run sanity checks. (Teleop reset and
@@ -427,19 +501,20 @@ int main(int argc, char** argv) {
 
     trossen::utils::SanityCheckConfig sanity_cfg{
       stats.elapsed.count(),
-      joint_rate_streams,
-      joint_rate_hz,
+      1,
+      polled_records_per_s,
       camera_streams,
       static_cast<int>(camera_fps),
       5.0,
       depth_cameras
     };
     // The push producers have stopped by the time this callback runs.
-    uint64_t imu_records = 0;
-    for (const auto& imu : base_imu_producers) imu_records += imu->episode_records();
+    uint64_t unchecked_records = 0;
+    for (const auto& imu : base_imu_producers) unchecked_records += imu->episode_records();
+    for (const auto& log : log_producers) unchecked_records += log->episode_records();
     const uint64_t rate_checked_records =
-      stats.records_written_current > imu_records
-        ? stats.records_written_current - imu_records : 0;
+      stats.records_written_current > unchecked_records
+        ? stats.records_written_current - unchecked_records : 0;
     perform_sanity_check(stats.current_episode_index, rate_checked_records, sanity_cfg);
   });
 
@@ -463,8 +538,69 @@ int main(int argc, char** argv) {
   });
 
   // ──────────────────────────────────────────────────────────
+  // Session start: staging poses
+  // ──────────────────────────────────────────────────────────
+
+  // Every component with a staging pose (follower arms, the lift) moves there
+  // once, in parallel, before teleop starts. get() rethrows the first failure;
+  // the other futures join as the vector unwinds.
+  print_status("staging");
+  try {
+    std::vector<std::shared_ptr<trossen::hw::teleop::TeleopCapable>> staged;
+    for (auto& [id, arm] : arm_components) staged.push_back(arm);
+    if (auto base = std::dynamic_pointer_cast<trossen::hw::teleop::TeleopCapable>(
+          base_component)) {
+      staged.push_back(base);
+    }
+    std::vector<std::future<void>> moves;
+    for (auto& component : staged) {
+      moves.push_back(std::async(std::launch::async, [component]() { component->stage(); }));
+    }
+    for (auto& move : moves) move.get();
+  } catch (const std::exception& e) {
+    std::cerr << "Error: staging failed: " << e.what() << "\n";
+    print_status("exited");
+    trossen::hw::ActiveHardwareRegistry::clear();
+    return 1;
+  }
+
+  // ──────────────────────────────────────────────────────────
+  // Skip-reset signal
+  // ──────────────────────────────────────────────────────────
+
+  // An operator screen sends SIGUSR1 to end a reset early. Outside a reset it has
+  // no effect: wait_for_reset() clears the flag when the next reset begins.
+  // The guard stops and joins the listener on every way out of main, an
+  // exception included, before `mgr` is destroyed.
+  struct SkipListener {
+    std::atomic<bool> running{true};
+    std::thread thread;
+    ~SkipListener() {
+      running.store(false);
+      if (thread.joinable()) thread.join();
+    }
+  } skip_listener;
+  skip_listener.thread = std::thread([&]() {
+    while (skip_listener.running.load()) {
+      if (g_skip_reset_requested.exchange(false)) {
+        std::cout << "[session] skip reset requested by SIGUSR1\n";
+        mgr.signal_reset_complete();
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+  });
+
+  // ──────────────────────────────────────────────────────────
   // Episode loop
   // ──────────────────────────────────────────────────────────
+
+  const auto max_episodes = cfg.session.max_episodes;
+  print_status(
+    "session episodes=" + (max_episodes ? std::to_string(*max_episodes) : std::string("0")) +
+    " episode_s=" + std::to_string(static_cast<int>(
+      cfg.session.max_duration ? cfg.session.max_duration->count() : 0.0)) +
+    " reset_s=" + std::to_string(static_cast<int>(
+      cfg.session.reset_duration ? cfg.session.reset_duration->count() : 0.0)));
 
   while (true) {
     if (trossen::utils::g_stop_requested) {
@@ -478,14 +614,21 @@ int main(int argc, char** argv) {
       break;
     }
 
+    print_status("recording episode=" + std::to_string(mgr.stats().current_episode_index));
     std::cout << "Recording...\n";
 
     auto action = mgr.monitor_episode();
 
-    // A stop mid-episode has already discarded the partial recording.
+    // shutdown() below saves an episode that a stop left in flight.
     if (action == trossen::runtime::UserAction::kStop) break;
     if (action == trossen::runtime::UserAction::kReRecord) {
+      // Re-record mid-episode: the episode is dropped, then a reset gives the
+      // operator time to set the scene up again. A second re-record press in that
+      // reset has nothing left to drop, so it only ends the reset.
       mgr.discard_current_episode();
+      print_status("reset rerecord=1");
+      action = mgr.wait_for_reset();
+      if (action == trossen::runtime::UserAction::kStop) break;
       continue;
     }
 
@@ -498,6 +641,10 @@ int main(int argc, char** argv) {
       break;
     }
 
+    // The session ends after its last episode, with no reset to wait out.
+    if (max_episodes && mgr.stats().total_episodes_completed >= *max_episodes) break;
+
+    print_status("reset rerecord=0");
     action = mgr.wait_for_reset();
     if (action == trossen::runtime::UserAction::kStop) break;
     if (action == trossen::runtime::UserAction::kReRecord) {
@@ -505,6 +652,7 @@ int main(int argc, char** argv) {
       continue;
     }
   }
+  print_status("stopping");
 
   // shutdown() calls stop_episode() (no-op if already stopped) then on_pre_shutdown
   mgr.shutdown();
@@ -527,5 +675,6 @@ int main(int argc, char** argv) {
   // which then breaks the *next* run's stream start. Release them while CUDA is alive.
   trossen::hw::ActiveHardwareRegistry::clear();
 
+  print_status("exited");
   return 0;
 }

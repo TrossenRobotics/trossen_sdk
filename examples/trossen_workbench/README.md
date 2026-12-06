@@ -82,7 +82,7 @@ This example binds three buttons on the **left** handle:
 | Button | Bit | Event | Effect |
 |---|---|---|---|
 | Top | 0 | `start` | While recording, save the episode and move on; while resetting, skip the wait. The first episode starts on its own |
-| Left | 1 | `stop_session` | End the whole session. An episode in progress is discarded (Ctrl+C saves it instead) |
+| Left | 1 | `stop_session` | End the whole session. An episode in progress is saved, as with Ctrl+C |
 | Bottom | 2 | `rerecord` | Discard the current episode (or the last one, while resetting) and go again |
 
 Buttons emit on the **rising edge** after a 40 ms debounce, so a held button is

@@ -122,11 +122,13 @@ a square dead region and a diagonal ~41% faster than straight ahead.
 | Button | Bit | Event | Effect |
 |---|---|---|---|
 | Left handle, top | 0 | `start` | While recording, save the episode and move on; while resetting, skip the wait. The first episode starts on its own |
-| Left handle, left | 1 | `stop_session` | End the whole session. An episode in progress is discarded (Ctrl+C saves it instead) |
+| Left handle, left | 1 | `stop_session` | End the whole session. An episode in progress is saved, as with Ctrl+C |
 | Left handle, bottom | 2 | `rerecord` | Discard the current episode (or the last one, while resetting) and go again |
 
 Buttons emit on the **rising edge** after a 40 ms debounce, so a held button is
 one intent rather than a stream of them.
+A binding with `"hold_ms": 1000` fires once after its button has been held for
+1 s instead of on the press.
 
 Unbound in this config: bit 3 on both handles, and bit 1 on the right. Pressing
 them does nothing. Re-binding any of this is a config edit, not a rebuild — see
@@ -172,6 +174,20 @@ homed" is an assumption nothing can check.
 If translation direction changes between bring-ups with nothing edited, that is
 the homed zero landing half a turn out — not an axis-inversion config bug. Do not
 chase it by flipping signs; a flip will only be right until the next restart.
+
+---
+
+## Lift, staging and odometry
+
+| Key in `hardware.mobile_base` | Effect |
+|---|---|
+| `"lift_control": "position"` | The lift buttons move a position goal at `max_lift_mps`, clamped to `lift_position_min` and `lift_position_max` (m above the bottom soft bound, both required). The default `"velocity"` sends the lift speed directly |
+| `"lift_staged_position": 0.5` | At session start, before teleop, the lift moves there and the session waits until it is within 5 mm (30 s limit) |
+| `"reset_odometry_on_episode": true` | The odometry is zeroed before every episode (1 s limit) |
+| `"use_lidar": true` | The base runs its lidar and records fused odometry |
+
+At session start every follower arm with a `staged_position` also moves there once.
+[config_rivet01.json](config_rivet01.json) sets all four.
 
 ---
 

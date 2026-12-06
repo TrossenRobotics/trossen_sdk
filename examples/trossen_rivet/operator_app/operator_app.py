@@ -1,0 +1,643 @@
+#!/usr/bin/env python3
+"""Fullscreen operator app for Rivet data collection with the SDK recorder, for non-technical operators.
+
+Same screens and Glide buttons as ~/rivet_collection_app; the recorder is trossen_rivet, which
+writes one MCAP file per episode.
+
+Pages, one decision each:
+  HOME      session status, START NEW SESSION, USB stick with an EJECT button
+  LIFT      the lift moves to the middle at the start: animation of the arms hitting a table, then
+            NOTHING IN THE WAY or HOW TO MOVE THE ROBOT
+  MOVE      FlySky remote animation (power on, all switches up, joysticks) and driving back to a safe spot
+  1 WHO     tap your name (people in config.yaml)
+  2 TASK    pick the task (tasks in config.yaml) and PRACTICE (recorded, then deleted) or REAL DATA
+  3 COUNT   how many episodes (episode_choices per task in config.yaml)
+  4 SAFETY  the robot will move: checklist, Glide buttons; YES, START
+  LIVE      big status while a session runs; during a reset a SKIP RESET button starts the next episode
+HOME and LIVE also show the session's known errors (camera, arm, bumper, ...) in plain words.
+Finished real sessions move to the USB stick automatically (copy, byte check, delete from the robot).
+Ending an episode early, re-recording and stopping also work from the left Glide buttons.
+SKIP RESET sends SIGUSR1 to the recorder, which ends its reset.
+
+    DISPLAY=:0 python3 operator_app.py              # on the rig
+    python3 operator_app.py --dry-run --size 540x960   # screen test: fake session, no robot
+"""
+
+import argparse
+import json
+import os
+import random
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+import tkinter as tk
+from datetime import datetime
+from pathlib import Path
+
+import yaml
+
+from status_display import (COLORS, MAX_PROBLEMS, TEXT, Session, describe, newest_log, recorder_pids,
+                            recorder_running)
+
+HERE = Path(__file__).resolve().parent
+POLL_MS = 250
+USB_POLL_S = 2.0
+GB_PER_HOUR = 33  # four 18 Mbps camera streams
+BG = "#2b2b2b"
+PANEL = "#3a3a3a"
+DISABLED = "#777777"
+BLUE = "#1f5fbf"
+ORANGE = "#e07000"
+LIGHT = "#d0d0d0"
+
+ANIM = HERE / "anim"
+LIFT_CHECK = ["lift_check"]
+MOVE_ROBOT = ["flysky", "drive_clear"]
+
+
+def anim_frames(parts: list[str]) -> tuple[int, list[Path]]:
+    """Frame files, one per tick, for animations in ANIM played one after another."""
+    fps, frames = 10, []
+    for part in parts:
+        seq = json.loads((ANIM / part / "sequence.json").read_text())
+        fps = seq["fps"]
+        frames += [ANIM / part / f for f in seq["frames"]]
+    return fps, frames
+
+
+GLIDE_HELP = (
+    "Left Glide buttons:\n"
+    "RIGHT = end episode / skip reset\n"
+    "LEFT = redo the episode\n"
+    "hold TOP = stop the session"
+)
+
+
+CONFIG = HERE / "config.yaml"
+TASK_KEYS = {"id": str, "name": str, "text": str, "episode_s": int, "reset_s": int,
+             "episode_choices": list, "default_episodes": int}
+
+
+def load_config() -> dict:
+    """Read and check config.yaml; raises ValueError naming the bad entry and how to fix it."""
+    try:
+        cfg = yaml.safe_load(CONFIG.read_text())
+    except (OSError, yaml.YAMLError) as e:
+        raise ValueError(f"config.yaml: cannot read it ({e}); fix the file next to operator_app.py") from e
+    if not isinstance(cfg, dict):
+        raise ValueError("config.yaml: expected keys collection_folder, practice_folder, recorder, "
+                         "robot_config, people, tasks")
+    for key in ("collection_folder", "practice_folder"):
+        if not isinstance(cfg.get(key), str):
+            raise ValueError(f"config.yaml: {key!r} is missing; set it to a folder such as ~/my_data")
+        cfg[key] = str(Path(cfg[key]).expanduser())
+    for key in ("recorder", "robot_config"):
+        if not isinstance(cfg.get(key), str):
+            raise ValueError(f"config.yaml: {key!r} is missing; set it to the trossen_rivet program and "
+                             "its robot config")
+        cfg[key] = str(Path(cfg[key]).expanduser())
+    people = cfg.get("people")
+    if not isinstance(people, list) or not people or not all(isinstance(n, (str, int)) for n in people):
+        raise ValueError("config.yaml: 'people' must be a list with at least one name")
+    cfg["people"] = [str(n).strip() for n in people]
+    tasks = cfg.get("tasks")
+    if not isinstance(tasks, list) or not tasks:
+        raise ValueError("config.yaml: 'tasks' must be a list with at least one task")
+    ids = set()
+    for i, t in enumerate(tasks, 1):
+        where = f"config.yaml: task {i} ({t.get('id', '?') if isinstance(t, dict) else t!r})"
+        if not isinstance(t, dict):
+            raise ValueError(f"{where}: expected id, name, text, episode_s, reset_s, ...")
+        for key, kind in TASK_KEYS.items():
+            if not isinstance(t.get(key), kind) or isinstance(t.get(key), bool):
+                raise ValueError(f"{where}: {key!r} is missing or not a {kind.__name__}")
+        if not re.fullmatch(r"[a-z0-9_]+", t["id"]) or t["id"] in ids:
+            raise ValueError(f"{where}: id must be unique and use only a-z, 0-9 and _")
+        ids.add(t["id"])
+        choices = t["episode_choices"]
+        if not choices or not all(isinstance(c, int) and c > 0 for c in choices):
+            raise ValueError(f"{where}: episode_choices must be positive whole numbers, e.g. [1, 2, 3]")
+        if t["default_episodes"] not in choices:
+            raise ValueError(f"{where}: default_episodes {t['default_episodes']} is not in episode_choices")
+        if t["episode_s"] <= 0 or t["reset_s"] < 0:
+            raise ValueError(f"{where}: episode_s must be above 0 and reset_s 0 or more")
+    return cfg
+
+
+def usb_sticks() -> list[dict]:
+    """Live, writable USB mounts under /media/$USER: mount point, device, label."""
+    out = subprocess.run(["findmnt", "-rn", "-o", "TARGET,SOURCE"], capture_output=True, text=True).stdout
+    sticks = []
+    for line in out.splitlines():
+        target, _, source = line.partition(" ")
+        target = target.replace("\\x20", " ")
+        if not target.startswith(f"/media/{os.environ.get('USER', 'trossen')}/") or not os.path.exists(source):
+            continue  # a stick pulled without unmounting leaves a dead mount behind
+        if subprocess.run(["timeout", "5", "test", "-w", target]).returncode != 0:
+            continue
+        label = subprocess.run(["lsblk", "-no", "LABEL", source], capture_output=True, text=True).stdout.strip()
+        sticks.append({"target": target, "device": source, "label": label or Path(target).name})
+    return sticks
+
+
+def fmt_min(seconds: int) -> str:
+    return f"{seconds // 60} min" if seconds % 60 == 0 else f"{seconds / 60:.1f} min"
+
+
+class DryRun:
+    """Fake recorder for screen tests: writes a short session log and a small dataset, moves no robot."""
+
+    def __init__(self) -> None:
+        self.root = Path(tempfile.mkdtemp(prefix="operator_app_dry_"))
+        self.usb = self.root / "usb"
+        self.usb.mkdir()
+        self.running = False
+        self.skip = threading.Event()
+
+    def start(self, env: dict) -> tuple[bool, str]:
+        threading.Thread(target=self._run, args=(env,), daemon=True).start()
+        return True, "started (dry run)"
+
+    def _run(self, env: dict) -> None:
+        self.running = True
+        parent = Path(env["PARENT"])
+        practice = env.get("PRACTICE") == "1"
+        name = f"{'practice_' if practice else ''}{env['PREFIX']}_{env['OPERATOR'].lower()}_{datetime.now():%Y%m%d_%H%M}"
+        log = parent / "logs" / f"{name}.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        ep_s, reset_s, num = 12, 20, int(env["NUM"])
+
+        def say(text: str) -> None:
+            with log.open("a") as f:
+                f.write(f"[status] {datetime.now():%Y-%m-%d %H:%M:%S} {text}\n")
+
+        log.write_text("")
+        say("staging")
+        time.sleep(3)
+        say(f"session episodes={num} episode_s={ep_s} reset_s={reset_s}")
+        for ep in range(num):
+            say(f"recording episode={ep}")
+            time.sleep(ep_s)
+            if ep < num - 1:
+                say("reset rerecord=0")
+                self.skip.clear()
+                if self.skip.wait(reset_s):
+                    with log.open("a") as f:
+                        f.write("[session] skip reset requested by SIGUSR1\n")
+                    time.sleep(2)  # the next episode opens its files
+        say("stopping")
+        if not practice:
+            data = parent / name
+            data.mkdir(parents=True)
+            (data / "episode_000000.mcap").write_bytes(random.randbytes(2_000_000))
+        time.sleep(2)
+        say("exited")
+        self.running = False
+
+
+class OperatorApp:
+    def __init__(self, dry: DryRun | None, size: tuple[int, int] | None) -> None:
+        self.dry = dry
+        self.size = size
+        self.cfg = self.read_config()
+        self.parent = Path(self.cfg["collection_folder"])
+        self.operators = self.cfg["people"]
+
+        self.root = tk.Tk()
+        self.root.title("Rivet data collection (SDK recorder)")
+        self.root.configure(bg=BG)
+        if size:
+            self.root.geometry(f"{size[0]}x{size[1]}")
+            w = min(size)
+        else:
+            self.root.attributes("-fullscreen", True)
+            w = min(self.root.winfo_screenwidth(), self.root.winfo_screenheight())
+        self.root.bind("<Escape>", lambda _: self.root.destroy())
+        self.w = w
+        self.f_huge = ("DejaVu Sans", -(w // 7), "bold")
+        self.f_big = ("DejaVu Sans", -(w // 11), "bold")
+        self.f_title = ("DejaVu Sans", -(w // 15), "bold")
+        self.f_btn = ("DejaVu Sans", -(w // 17), "bold")
+        self.f_text = ("DejaVu Sans", -(w // 28))
+        self.f_bold = ("DejaVu Sans", -(w // 24), "bold")
+
+        # choices made in the wizard
+        self.operator: str | None = None
+        self.task: dict | None = None
+        self.practice = False
+        self.episodes: int | None = None
+
+        self.session: Session | None = None
+        self.state = "STOPPED"
+        self.was_running = False
+        self.last_session_practice = False
+        self.copying = False
+        self.starting = False
+        self.sticks: list[dict] = []
+        self.usb_checked = 0.0
+        self.message = ("", "white")
+
+        self.footer = tk.Frame(self.root, bg=PANEL, padx=16, pady=12)
+        self.footer.pack(fill="x", side="bottom")
+        self.usb_label = tk.Label(self.footer, font=self.f_text, bg=PANEL, fg="white", justify="left", anchor="w",
+                                  wraplength=int(w * 0.62))
+        self.usb_label.pack(side="left", fill="x", expand=True)
+        self.eject_btn = tk.Button(self.footer, text="EJECT USB", font=self.f_bold, relief="flat", bd=0,
+                                   padx=14, pady=8, command=self.eject)
+        self.eject_btn.pack(side="right")
+        self.msg_label = tk.Label(self.root, font=self.f_bold, bg=BG, fg="white", wraplength=w - 40,
+                                  justify="left")
+        self.msg_label.pack(fill="x", side="bottom", padx=16)
+        self.body = tk.Frame(self.root, bg=BG)
+        self.body.pack(fill="both", expand=True)
+
+        self.page = ""
+        self.anim_job = None
+        self.show("home")
+        self.tick()
+
+    # ---------- page plumbing ----------
+    def show(self, page: str) -> None:
+        self.page = page
+        if self.anim_job is not None:
+            self.root.after_cancel(self.anim_job)
+            self.anim_job = None
+        for child in self.body.winfo_children():
+            child.destroy()
+        getattr(self, f"page_{page}")()
+
+    def title(self, text: str) -> None:
+        tk.Label(self.body, text=text, font=self.f_title, bg=BG, fg="white", wraplength=self.w - 40,
+                 justify="left").pack(anchor="w", padx=20, pady=(30, 16))
+
+    def big_button(self, parent, text, color, command, fg="white", state="normal") -> tk.Button:
+        return tk.Button(parent, text=text, font=self.f_btn, bg=color if state == "normal" else DISABLED, fg=fg,
+                         activebackground=color, activeforeground=fg, disabledforeground="#dddddd",
+                         relief="flat", bd=0, pady=18, command=command, state=state, wraplength=self.w - 80)
+
+    def nav(self, back: str | None, next_cmd, next_text="NEXT", next_ok=True) -> None:
+        row = tk.Frame(self.body, bg=BG)
+        row.pack(side="bottom", fill="x", padx=20, pady=20)
+        if back:
+            self.big_button(row, "BACK", "#666666", lambda: self.show(back)).pack(side="left", expand=True,
+                                                                                 fill="x", padx=8)
+        self.big_button(row, next_text, COLORS["RECORDING"], next_cmd,
+                        state="normal" if next_ok else "disabled").pack(side="left", expand=True, fill="x",
+                                                                         padx=8)
+
+    def animation(self, parts: list[str]) -> None:
+        """Loop the frames of parts in a label; loads one PNG per tick, so only one frame is in memory."""
+        fps, frames = anim_frames(parts)
+        label = tk.Label(self.body, bg="white")
+        label.pack(padx=20)
+        shrink = 2 if self.w < 940 else 1  # the frames are 900 px wide
+
+        def tick(i: int) -> None:
+            img = tk.PhotoImage(file=str(frames[i]))
+            if shrink > 1:
+                img = img.subsample(shrink)
+            label.configure(image=img)
+            label.image = img
+            self.anim_job = self.root.after(1000 // fps, tick, (i + 1) % len(frames))
+
+        tick(0)
+
+    def choice_grid(self, items: list, selected, on_pick, cols: int = 2, label=str) -> None:
+        grid = tk.Frame(self.body, bg=BG)
+        grid.pack(fill="x", padx=20)
+        for i, item in enumerate(items):
+            on = item == selected
+            tk.Button(grid, text=label(item), font=self.f_bold, bg=BLUE if on else LIGHT,
+                      fg="white" if on else "black", activebackground=BLUE if on else "#e0e0e0",
+                      activeforeground="white" if on else "black", relief="flat", bd=0, pady=14,
+                      wraplength=(self.w - 80) // cols, command=lambda it=item: on_pick(it)).grid(
+                row=i // cols, column=i % cols, sticky="ew", padx=6, pady=6)
+        for c in range(cols):
+            grid.columnconfigure(c, weight=1, uniform="choices")
+
+    # ---------- pages ----------
+    def page_home(self) -> None:
+        self.status_panel(self.body)
+        row = tk.Frame(self.body, bg=BG)
+        row.pack(fill="x", padx=20, pady=16)
+        ok, why = self.can_start()
+        self.start_btn = self.big_button(row, "START NEW SESSION", COLORS["RECORDING"], self.begin,
+                                         state="normal" if ok else "disabled")
+        self.start_btn.pack(fill="x", pady=(0, 10))
+        self.why_label = tk.Label(row, text=why, font=self.f_text, bg=BG, fg="white", wraplength=self.w - 40)
+        self.why_label.pack(anchor="w")
+
+    def page_lift(self) -> None:
+        self.title("Before you start: will the lift hit anything?")
+        tk.Label(self.body, text="When the session starts, the robot moves the lift to the middle BY ITSELF, "
+                                 "even if nobody touches the Glides. Look at the robot now: is a table or "
+                                 "anything else above or below the arms?",
+                 font=self.f_text, bg=BG, fg="white", wraplength=self.w - 40, justify="left").pack(
+            anchor="w", padx=20, pady=(0, 12))
+        row = tk.Frame(self.body, bg=BG)  # packed before the animation so the buttons always fit
+        row.pack(side="bottom", fill="x", padx=20, pady=20)
+        self.big_button(row, "IT COULD HIT:\nHOW TO MOVE THE ROBOT", ORANGE, lambda: self.show("move")).pack(
+            fill="x", pady=(0, 12))
+        self.big_button(row, "NOTHING IN THE WAY: NEXT", COLORS["RECORDING"], lambda: self.show("who")).pack(
+            fill="x")
+        self.animation(LIFT_CHECK)
+
+    def page_move(self) -> None:
+        self.title("Move the robot to a safe spot")
+        self.nav("lift", lambda: self.show("who"), next_text="ROBOT IS SAFE: NEXT")
+        self.animation(MOVE_ROBOT)
+
+    def page_who(self) -> None:
+        self.title("1 of 4.  Who is operating?")
+        self.choice_grid(self.operators, self.operator, lambda n: (setattr(self, "operator", n), self.show("who")))
+        self.nav("lift", lambda: self.show("task"), next_ok=self.operator is not None)
+
+    def page_task(self) -> None:
+        self.title("2 of 4.  What are we doing?")
+        self.choice_grid(self.cfg["tasks"], self.task, self.pick_task, cols=1,
+                         label=lambda t: f"{t['name']}\n{fmt_min(t['episode_s'])} episodes, "
+                                         f"{fmt_min(t['reset_s'])} resets")
+        tk.Label(self.body, text="Practice or real data?", font=self.f_bold, bg=BG, fg="white").pack(
+            anchor="w", padx=20, pady=(30, 6))
+        self.choice_grid([True, False], self.practice,
+                         lambda p: (setattr(self, "practice", p), self.show("task")),
+                         label=lambda p: "PRACTICE\nnot saved" if p else "REAL DATA\nsaved")
+        self.nav("who", lambda: self.show("count"), next_ok=self.task is not None)
+
+    def pick_task(self, task: dict) -> None:
+        if task is not self.task:
+            self.episodes = task["default_episodes"]
+        self.task = task
+        self.show("task")
+
+    def page_count(self) -> None:
+        t = self.task
+        self.title("3 of 4.  How many episodes?")
+        self.choice_grid(t["episode_choices"], self.episodes,
+                         lambda n: (setattr(self, "episodes", n), self.show("count")), cols=3)
+        if self.episodes:
+            total = self.episodes * t["episode_s"] + (self.episodes - 1) * t["reset_s"]
+            text = (f"{self.episodes} x {fmt_min(t['episode_s'])} episodes,\n{fmt_min(t['reset_s'])} resets "
+                    f"in between:\nabout {fmt_min(total)} in total"
+                    + ("\n\nPRACTICE: nothing is saved." if self.practice else ""))
+            tk.Label(self.body, text=text, font=self.f_bold, bg=BG, fg="white", justify="left").pack(
+                anchor="w", padx=20, pady=30)
+        self.nav("task", lambda: self.show("safety"), next_ok=self.episodes is not None)
+
+    def page_safety(self) -> None:
+        self.title("4 of 4.  Before you start")
+        tk.Label(self.body, text="THE ROBOT WILL MOVE BY ITSELF:\narms go to their start pose,\nthe lift goes to the "
+                                 "middle.", font=self.f_bold, bg=COLORS["STOPPED"], fg="white",
+                 justify="left", padx=16, pady=12).pack(fill="x", padx=20)
+        checks = ("1.  Arms and lift are clear of people,\n     the table and the bin.\n"
+                  "2.  You are holding both Glides,\n     resting at neutral.\n"
+                  "3.  Nothing is above or below the arms\n     (the lift moves to the middle).\n\n" + GLIDE_HELP)
+        tk.Label(self.body, text=checks, font=self.f_text, bg=BG, fg="white", justify="left").pack(
+            anchor="w", padx=20, pady=16)
+        summary = (f"{self.operator}  |  {self.task['name']}  |  {self.episodes} episode(s)  |  "
+                   + ("PRACTICE" if self.practice else "REAL DATA") + "  |  SDK recorder")
+        tk.Label(self.body, text=summary, font=self.f_bold, bg=BG, fg="#9fd0ff", wraplength=self.w - 40,
+                 justify="left").pack(anchor="w", padx=20)
+        self.nav("count", self.start, next_text="YES, START", next_ok=self.can_start()[0])
+
+    def page_live(self) -> None:
+        self.status_panel(self.body)
+        self.live_box = tk.Frame(self.body, bg=BG)
+        self.live_box.pack(fill="x", padx=20, pady=12)
+        self.live_state = None
+
+    def refresh_live_box(self) -> None:
+        if self.state == self.live_state:
+            return
+        self.live_state = self.state
+        for child in self.live_box.winfo_children():
+            child.destroy()
+        if self.state == "RESET":
+            tk.Label(self.live_box, text="Reset done?\nPress SKIP RESET to\nstart the next episode.",
+                     font=self.f_title, bg=BG, fg=COLORS["RESET"], justify="center",
+                     wraplength=self.w - 60).pack(fill="x", pady=(0, 10))
+            self.big_button(self.live_box, "SKIP RESET  >  START NEXT EPISODE", BLUE, self.skip_reset).pack(
+                fill="x")
+            tk.Label(self.live_box, text="(or press RIGHT on the left Glide)", font=self.f_text, bg=BG,
+                     fg="white", wraplength=self.w - 60).pack(pady=(6, 0))
+        elif self.state == "NEXT":
+            tk.Label(self.live_box, text="Saving the last episode.\nHold the Glides at neutral:\nthe next "
+                                         "episode starts\nin a few seconds.", font=self.f_title, bg=BG,
+                     fg="#9fd0ff", justify="center", wraplength=self.w - 60).pack(fill="x")
+        elif self.state == "RECORDING":
+            tk.Label(self.live_box, text="Finished early? Press RIGHT\non the left Glide.\n\n" + GLIDE_HELP,
+                     font=self.f_text, bg=BG, fg="white", justify="left", wraplength=self.w - 60).pack(anchor="w")
+
+    def status_panel(self, parent) -> None:
+        self.panel = tk.Frame(parent)
+        self.panel.pack(fill="both", expand=True)
+        self.p_big = tk.Label(self.panel, font=self.f_huge)
+        self.p_mid = tk.Label(self.panel, font=self.f_big)
+        self.p_small = tk.Label(self.panel, font=self.f_text)
+        for label in (self.p_big, self.p_mid, self.p_small):
+            label.pack(expand=True)
+        # Shown under the panel only while the session on screen has problems (see refresh_problems).
+        self.p_err = tk.Label(parent, font=self.f_bold, bg="#5a0f17", fg="white", justify="left", anchor="w",
+                              wraplength=self.w - 60, padx=14, pady=10)
+
+    def refresh_problems(self) -> None:
+        """Show the newest problems of the session on screen, or hide the box when it has none."""
+        problems = self.session.problems[-MAX_PROBLEMS:] if self.session else []
+        if not problems:
+            self.p_err.pack_forget()
+            return
+        text = "PROBLEM - write it on the error log sheet:\n" + "\n".join(problems)
+        if self.p_err.cget("text") != text:
+            self.p_err.configure(text=text)
+        if not self.p_err.winfo_ismapped():
+            self.p_err.pack(after=self.panel, fill="x", padx=20, pady=(10, 0))
+
+    # ---------- actions ----------
+    def read_config(self) -> dict:
+        cfg = load_config()
+        if self.dry:
+            cfg["collection_folder"] = str(self.dry.root / "collection")
+            cfg["practice_folder"] = str(self.dry.root / "practice")
+        return cfg
+
+    def begin(self) -> None:
+        try:
+            self.cfg = self.read_config()
+        except ValueError as e:
+            self.message = (f"Setup file problem, call support:\n{e}", "#ff8080")
+            self.show("home")
+            return
+        self.parent = Path(self.cfg["collection_folder"])
+        self.operators = self.cfg["people"]
+        self.message = ("", "white")
+        self.show("lift")
+
+    def running(self) -> bool:
+        return self.dry.running if self.dry else recorder_running()
+
+    def can_start(self) -> tuple[bool, str]:
+        if self.starting:
+            return False, "Starting..."
+        if self.running():
+            return False, "A session is running."
+        if self.copying:
+            return False, "Wait: saving the last session to the USB stick."
+        return True, "Ready (SDK recorder)."
+
+    def start(self) -> None:
+        t = self.task
+        env = dict(os.environ, NUM=str(self.episodes), EP_S=str(t["episode_s"]), RESET_S=str(t["reset_s"]),
+                   TASK=t["text"], PREFIX=f"rivet_{t['id']}", OPERATOR=self.operator or "",
+                   PRACTICE="1" if self.practice else "0", PARENT=self.cfg["collection_folder"],
+                   PRACTICE_DIR=self.cfg["practice_folder"], RECORDER=self.cfg["recorder"],
+                   ROBOT_CONFIG=self.cfg["robot_config"])
+        self.starting = True
+        self.last_session_practice = self.practice
+        self.message = ("", "white")
+        self.show("live")
+        if self.dry:
+            self.after_start(*self.dry.start(env))
+            return
+
+        def run() -> None:
+            r = subprocess.run(["bash", str(HERE / "start_session.sh")], capture_output=True, text=True, env=env)
+            self.root.after(0, self.after_start, r.returncode == 0, (r.stdout + r.stderr).strip())
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def after_start(self, ok: bool, out: str) -> None:
+        if not ok:
+            self.message = (f"Could not start. Call support.\n{out.splitlines()[-1] if out else ''}", "#ff8080")
+            self.starting = False
+            self.show("home")
+            return
+        self.root.after(15000, lambda: setattr(self, "starting", False))
+
+    def skip_reset(self) -> None:
+        if self.session is not None and self.session.state == "RESET":
+            self.session.state, self.session.since = "NEXT", datetime.now()  # instant feedback
+        if self.dry:
+            self.dry.skip.set()
+            return
+        for pid in recorder_pids():
+            try:
+                os.kill(pid, signal.SIGUSR1)
+            except ProcessLookupError:
+                pass  # the recorder exited between the lookup and the signal
+
+    # ---------- USB ----------
+    def usb_target(self) -> dict | None:
+        if self.dry:
+            return {"target": str(self.dry.usb), "device": "", "label": "DRY_RUN_USB"}
+        return self.sticks[0] if len(self.sticks) == 1 else None
+
+    def move_to_usb(self) -> None:
+        target = self.usb_target()
+        if target is None:
+            text = "No USB stick" if not self.sticks else "More than one USB stick"
+            self.message = (f"{text}: the session is kept on the robot.", "#ffd24d")
+            return
+        self.copying = True
+        self.message = ("Saving the session to the USB stick... do not unplug.", "#ffd24d")
+
+        def run() -> None:
+            env = dict(os.environ, PARENT=str(self.parent))
+            r = subprocess.run(["bash", str(HERE / "copy_to_usb.sh"), target["target"]], capture_output=True,
+                               text=True, env=env)
+            self.root.after(0, self.after_copy, r.returncode == 0, (r.stdout + r.stderr).strip())
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def after_copy(self, ok: bool, out: str) -> None:
+        self.copying = False
+        if ok:
+            self.message = ("Saved to the USB stick and checked. OK", "#7dff9a")
+        else:
+            last = out.splitlines()[-1] if out else ""
+            self.message = (f"USB SAVE FAILED, data kept on the robot. Call support.\n{last[-150:]}", "#ff8080")
+
+    def eject(self) -> None:
+        target = self.usb_target()
+        if target is None or self.dry:
+            return
+        if self.running() or self.copying:
+            self.message = ("Wait until the session is saved before ejecting.", "#ffd24d")
+            return
+        disk = subprocess.run(["lsblk", "-no", "PKNAME", target["device"]], capture_output=True,
+                              text=True).stdout.strip()
+        r = subprocess.run(["udisksctl", "unmount", "-b", target["device"], "--no-user-interaction"],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            self.message = (f"Could not eject the stick. Call support.\n{(r.stderr or r.stdout).strip()[-150:]}",
+                            "#ff8080")
+            return
+        if disk:
+            subprocess.run(["udisksctl", "power-off", "-b", f"/dev/{disk}", "--no-user-interaction"],
+                           capture_output=True)
+        self.usb_checked = 0.0
+        self.message = (f"USB stick {target['label']} ejected. SAFE TO UNPLUG.", "#7dff9a")
+
+    # ---------- loop ----------
+    def tick(self) -> None:
+        log = newest_log(self.parent)
+        if log is not None and (self.session is None or log != self.session.path):
+            self.session = Session(log, None if self.dry else Path(self.cfg["robot_config"]))
+        if self.session is not None:
+            self.session.update()
+        running = self.running()
+        state, big, mid, small = describe(self.session, running)
+        self.state = state
+        if self.session is not None and self.session.practice:
+            small = "PRACTICE - not saved\n" + small
+
+        if running and self.page != "live":
+            self.show("live")
+        if self.page in ("home", "live"):
+            color, fg = COLORS[state], TEXT[state]
+            self.panel.configure(bg=color)
+            for label, text in ((self.p_big, big), (self.p_mid, mid), (self.p_small, small)):
+                label.configure(text=text, bg=color, fg=fg)
+            self.refresh_problems()
+        if self.page == "live":
+            self.refresh_live_box()
+            if not running and not self.starting:
+                self.show("home")
+        if self.page == "home":
+            ok, why = self.can_start()
+            self.start_btn.configure(state="normal" if ok else "disabled",
+                                     bg=COLORS["RECORDING"] if ok else DISABLED)
+            self.why_label.configure(text=why)
+
+        if self.was_running and not running and not self.last_session_practice:
+            self.move_to_usb()
+        self.was_running = running
+
+        if time.time() - self.usb_checked > USB_POLL_S:
+            self.usb_checked = time.time()
+            self.sticks = [] if self.dry else usb_sticks()
+            target = self.usb_target()
+            if target is None:
+                text = "USB: NONE plugged in.\nSessions stay on the robot." if not self.sticks else \
+                    "USB: more than one stick.\nLeave only one."
+            else:
+                free = shutil.disk_usage(target["target"]).free / 1e9
+                text = f"USB: {target['label']}\n{free:.0f} GB free, about {free / GB_PER_HOUR:.0f} h"
+            self.usb_label.configure(text=text)
+            can_eject = target is not None and not self.dry and not running and not self.copying
+            self.eject_btn.configure(state="normal" if can_eject else "disabled",
+                                     bg=LIGHT if can_eject else DISABLED)
+        self.msg_label.configure(text=self.message[0], fg=self.message[1])
+        self.root.after(POLL_MS, self.tick)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--dry-run", action="store_true", help="fake session for screen tests; no robot, no USB")
+    ap.add_argument("--size", help="windowed WxH instead of fullscreen, for testing")
+    args = ap.parse_args()
+    size = tuple(int(v) for v in args.size.split("x")) if args.size else None
+    OperatorApp(DryRun() if args.dry_run else None, size).root.mainloop()
