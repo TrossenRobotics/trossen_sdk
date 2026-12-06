@@ -17,17 +17,6 @@
 #include <string>
 #include <vector>
 
-// libtrossen_arm 1.15 and newer install their version here; 1.11 does not.
-#if __has_include("libtrossen_arm/trossen_arm_config.hpp")
-#include "libtrossen_arm/trossen_arm_config.hpp"
-#endif
-#if defined(DRIVER_VERSION_MAJOR) && \
-  (DRIVER_VERSION_MAJOR > 1 || (DRIVER_VERSION_MAJOR == 1 && DRIVER_VERSION_MINOR >= 15))
-#define TROSSEN_SDK_HAS_ARM_1_15_END_EFFECTORS 1
-#else
-#define TROSSEN_SDK_HAS_ARM_1_15_END_EFFECTORS 0
-#endif
-
 namespace trossen::hw::arm {
 
 namespace {
@@ -88,27 +77,45 @@ struct EndEffectorEntry {
 // qualified name is trossen_arm::StandardEndEffector.
 using SEE = trossen_arm::StandardEndEffector;
 
-const EndEffectorEntry kEndEffectors[] = {
-  {"wxai_v0_base",     &SEE::wxai_v0_base,     false, true},
-  {"wxai_v0_leader",   &SEE::wxai_v0_leader,   true, true},
-  {"wxai_v0_follower", &SEE::wxai_v0_follower, false, true},
-  {"vxai_v0_base",     &SEE::vxai_v0_base,     false, true},
-  {"no_gripper",       &SEE::no_gripper,       false, false},
-  {"core_base",     &SEE::core_base,     false, true},
-  {"core_leader",   &SEE::core_leader,   true, true},
-  {"core_follower", &SEE::core_follower, false, true},
-  {"pro_base",      &SEE::pro_base,      false, true},
-  {"pro_leader",    &SEE::pro_leader,    true, true},
-  {"pro_follower",  &SEE::pro_follower,  false, true},
-#if TROSSEN_SDK_HAS_ARM_1_15_END_EFFECTORS
-  // Rivet hardware, from trossen_arm 1.15: a compliant follower gripper carrying a wrist
-  // ZED X Nano, and the Glide leaders' trigger grippers. They set the mass, inertia and gripper
-  // geometry the controller uses, so a Glide must not be configured as wxai_v0_leader.
-  {"pro_follower_compliant_zed_x_nano", &SEE::pro_follower_compliant_zed_x_nano, false, true},
-  {"glide_left_trigger",  &SEE::glide_left_trigger,  true, true},
-  {"glide_right_trigger", &SEE::glide_right_trigger, true, true},
-#endif
-};
+/// Rivet hardware, from trossen_arm 1.15: a compliant follower gripper carrying a wrist ZED X
+/// Nano, and the Glide leaders' trigger grippers. They set the mass, inertia and gripper geometry
+/// the controller uses, so a Glide must not be configured as wxai_v0_leader. Detected from the
+/// driver's own types, since release packages install no version header: against an older
+/// driver the list is empty and those names are rejected as unknown.
+template <typename E>
+std::vector<EndEffectorEntry> rivet_end_effectors() {
+  if constexpr (requires {
+                  &E::pro_follower_compliant_zed_x_nano;
+                  &E::glide_left_trigger;
+                  &E::glide_right_trigger;
+                }) {
+    return {
+      {"pro_follower_compliant_zed_x_nano", &E::pro_follower_compliant_zed_x_nano, false, true},
+      {"glide_left_trigger",  &E::glide_left_trigger,  true, true},
+      {"glide_right_trigger", &E::glide_right_trigger, true, true},
+    };
+  } else {
+    return {};
+  }
+}
+
+const std::vector<EndEffectorEntry> kEndEffectors = [] {
+  std::vector<EndEffectorEntry> entries = {
+    {"wxai_v0_base",     &SEE::wxai_v0_base,     false, true},
+    {"wxai_v0_leader",   &SEE::wxai_v0_leader,   true, true},
+    {"wxai_v0_follower", &SEE::wxai_v0_follower, false, true},
+    {"vxai_v0_base",     &SEE::vxai_v0_base,     false, true},
+    {"no_gripper",       &SEE::no_gripper,       false, false},
+    {"core_base",     &SEE::core_base,     false, true},
+    {"core_leader",   &SEE::core_leader,   true, true},
+    {"core_follower", &SEE::core_follower, false, true},
+    {"pro_base",      &SEE::pro_base,      false, true},
+    {"pro_leader",    &SEE::pro_leader,    true, true},
+    {"pro_follower",  &SEE::pro_follower,  false, true},
+  };
+  for (const auto& entry : rivet_end_effectors<SEE>()) entries.push_back(entry);
+  return entries;
+}();
 
 const EndEffectorEntry& resolve_end_effector(const std::string& name) {
   for (const auto& entry : kEndEffectors) {
