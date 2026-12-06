@@ -88,6 +88,9 @@ target_link_libraries(test_session_manager PRIVATE trossen_sdk GTest::gtest_main
 add_executable(test_session_manager_discard test_session_manager_discard.cpp)
 target_link_libraries(test_session_manager_discard PRIVATE trossen_sdk GTest::gtest_main)
 
+add_executable(test_session_manager_stream_rates test_session_manager_stream_rates.cpp)
+target_link_libraries(test_session_manager_stream_rates PRIVATE trossen_sdk GTest::gtest_main)
+
 add_executable(test_keyboard_input_utils test_keyboard_input_utils.cpp)
 target_link_libraries(test_keyboard_input_utils PRIVATE trossen_sdk GTest::gtest_main)
 
@@ -190,6 +193,7 @@ gtest_discover_tests(test_scheduler)
 gtest_discover_tests(test_lerobot_v3_layout)
 gtest_discover_tests(test_session_manager)
 gtest_discover_tests(test_session_manager_discard)
+gtest_discover_tests(test_session_manager_stream_rates)
 gtest_discover_tests(test_keyboard_input_utils)
 gtest_discover_tests(test_teleop_space_helpers)
 gtest_discover_tests(test_teleop_controller)

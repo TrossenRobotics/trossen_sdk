@@ -27,13 +27,16 @@ namespace trossen::runtime {
 namespace {
 
 // Shared fan-out used by both the push-producer and polled-producer emit lambdas so the
-// per-record path stays in lockstep across them.
+// per-record path stays in lockstep across them. Every record is counted by stream id for
+// the rate report.
 void fan_out_record_(
   io::Sink* sink,
+  StreamRates* rates,
   const std::vector<std::shared_ptr<observer::ObserverBase>>& observers,
   std::shared_ptr<data::RecordBase> rec)
 {
   if (!rec) return;
+  rates->count(rec->id);
   if (observers.empty()) {
     sink->enqueue(std::move(rec));
     return;
@@ -461,10 +464,14 @@ bool SessionManager::start_episode() {
   // Start push producers (own threads, emit into current sink)
   // Capture shared_ptr to ensure Sink lifetime outlives any in-flight emit callbacks
   std::shared_ptr<io::Sink> sink_shared = current_sink_;
+  // Counts left from the previous episode's last report window would inflate this
+  // episode's first rates.
+  stream_rates_->take();
   for (const auto& ppe : push_producer_entries_) {
     bool started = ppe.producer->start(
-      [sink_shared, observers_snapshot](std::shared_ptr<data::RecordBase> rec) {
-        fan_out_record_(sink_shared.get(), observers_snapshot, std::move(rec));
+      [sink_shared, rates = stream_rates_, observers_snapshot](
+        std::shared_ptr<data::RecordBase> rec) {
+        fan_out_record_(sink_shared.get(), rates.get(), observers_snapshot, std::move(rec));
       });
     if (!started) {
       std::cerr << "Failed to start push producer; aborting episode startup." << std::endl;
@@ -525,10 +532,10 @@ bool SessionManager::start_episode() {
     // the inner lambda captures it by reference since poll() invokes emit synchronously
     // and never stores it, avoiding a per-tick vector copy.
     scheduler_->add_task(pt.period,
-      [producer = pt.producer, sink_ptr, observers_snapshot]() {
+      [producer = pt.producer, sink_ptr, rates = stream_rates_, observers_snapshot]() {
         producer->poll(
-          [sink_ptr, &observers_snapshot](std::shared_ptr<data::RecordBase> rec) {
-            fan_out_record_(sink_ptr, observers_snapshot, std::move(rec));
+          [sink_ptr, &rates, &observers_snapshot](std::shared_ptr<data::RecordBase> rec) {
+            fan_out_record_(sink_ptr, rates.get(), observers_snapshot, std::move(rec));
           });
       }, pt.opts);
   }
@@ -1009,6 +1016,55 @@ void SessionManager::print_stats_line(const SessionManager::Stats& stats) {
   std::cout << std::flush;
 }
 
+std::vector<std::string> SessionManager::camera_stream_ids_() const {
+  std::vector<std::string> ids;
+  auto collect = [&ids](const auto& meta) {
+    if (!meta) return;
+    const auto info = meta->get_stream_info();
+    if (!info.is_object() || !info.contains("cameras") || !info.at("cameras").is_object()) {
+      return;
+    }
+    for (const auto& cam : info.at("cameras").items()) {
+      if (cam.value().is_object() && cam.value().value("is_depth_map", false)) continue;
+      ids.push_back(cam.key());
+    }
+  };
+  for (const auto& pt : producer_tasks_) {
+    if (pt.producer) collect(pt.producer->metadata());
+  }
+  for (const auto& ppe : push_producer_entries_) {
+    if (ppe.producer) collect(ppe.producer->metadata());
+  }
+  return ids;
+}
+
+std::string SessionManager::report_stream_rates_(
+  std::chrono::steady_clock::time_point now,
+  std::chrono::duration<double> window)
+{
+  const auto counts = stream_rates_->take();
+  if (cfg_->stream_rates_interval > 0.0 && window.count() > 0.0) {
+    // Formatted in its own stream so std::fixed does not stick to std::cout.
+    std::ostringstream line;
+    line << "[rates]" << std::fixed << std::setprecision(1);
+    for (const auto& [id, n] : counts) {
+      line << ' ' << id << '=' << static_cast<double>(n) / window.count();
+    }
+    std::cout << line.str() << std::endl;
+  }
+  std::string stalled;
+  const std::chrono::duration<double> stall_timeout{cfg_->camera_stall_timeout};
+  for (auto& [id, last] : camera_last_frame_) {
+    const auto it = counts.find(id);
+    if (it != counts.end() && it->second > 0) {
+      last = now;
+    } else if (stalled.empty() && stall_timeout.count() > 0.0 && now - last >= stall_timeout) {
+      stalled = id;
+    }
+  }
+  return stalled;
+}
+
 bool SessionManager::hardware_faulted_() {
   if (hardware_fault_reported_.load()) return true;
   auto check = [this](const std::shared_ptr<hw::HardwareComponent>& c) {
@@ -1172,6 +1228,20 @@ UserAction SessionManager::monitor_episode(
 
   auto last_update = std::chrono::steady_clock::now();
 
+  // Rate reports and the camera stall check share one clock that starts with the episode;
+  // start_episode() reset the counts just before the producers started. The stall check
+  // still runs once a second when rate lines are off.
+  const bool report_rates =
+    cfg_->stream_rates_interval > 0.0 || cfg_->camera_stall_timeout > 0.0;
+  const std::chrono::duration<double> report_interval{
+    cfg_->stream_rates_interval > 0.0 ? cfg_->stream_rates_interval : 1.0};
+  camera_last_frame_.clear();
+  for (const auto& id : camera_stream_ids_()) {
+    stream_rates_->add(id);
+    camera_last_frame_[id] = episode_start_time_;
+  }
+  auto last_report = episode_start_time_;
+
   while (!are_final_stats_emitted()) {
     // Halt on disconnect of the attached session-control source, throwing the
     // partial recording away on the way out.
@@ -1181,6 +1251,22 @@ UserAction SessionManager::monitor_episode(
 
     // Failed hardware ends the session; the caller's shutdown() saves the episode.
     if (hardware_faulted_()) return UserAction::kStop;
+
+    // A camera that sends no frames ends the session the same way.
+    if (report_rates) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now - last_report >= report_interval) {
+        const std::string stalled = report_stream_rates_(now, now - last_report);
+        last_report = now;
+        if (!stalled.empty()) {
+          std::cerr << "\n[session] camera '" << stalled << "' sent no frames for "
+                    << cfg_->camera_stall_timeout
+                    << " s; stopping the session and saving the episode in progress."
+                    << std::endl;
+          return UserAction::kStop;
+        }
+      }
+    }
 
     // Drain any event pushed by the attached source. Coalescing means
     // we only see the most recent intent — good enough for human-scale

@@ -6,6 +6,7 @@
 #ifndef TROSSEN_SDK__CONFIGURATION__TYPES__RUNTIME__SESSION_MANAGER_CONFIG_HPP_
 #define TROSSEN_SDK__CONFIGURATION__TYPES__RUNTIME__SESSION_MANAGER_CONFIG_HPP_
 
+#include <algorithm>
 #include <chrono>
 #include <optional>
 
@@ -22,6 +23,12 @@ struct SessionManagerConfig : public BaseConfig {
   /// Positive = countdown timer (seconds). Zero = no wait (skip reset).
   /// nullopt (field absent) = infinite wait for user input.
   std::optional<std::chrono::duration<double>> reset_duration{std::nullopt};
+  /// Seconds between "[rates] <stream>=<records per second> ..." lines while an episode
+  /// records. Zero = no rate lines.
+  double stream_rates_interval{1.0};
+  /// Seconds a camera stream may go without a frame during an episode before the session
+  /// stops and saves the episode. Zero = never stop for this.
+  double camera_stall_timeout{15.0};
 
   std::string type() const override { return "session_manager"; }
 
@@ -51,6 +58,13 @@ struct SessionManagerConfig : public BaseConfig {
           c.reset_duration = std::chrono::duration<double>{0.0};
         }
       }
+    }
+
+    if (j.contains("stream_rates_interval")) {
+      c.stream_rates_interval = std::max(0.0, j.at("stream_rates_interval").get<double>());
+    }
+    if (j.contains("camera_stall_timeout")) {
+      c.camera_stall_timeout = std::max(0.0, j.at("camera_stall_timeout").get<double>());
     }
 
     return c;

@@ -186,6 +186,8 @@ void SdkConfig::populate_global_config() const {
     if (session.reset_duration.has_value()) {
       sm["reset_duration"] = session.reset_duration->count();
     }
+    sm["stream_rates_interval"] = session.stream_rates_interval;
+    sm["camera_stall_timeout"] = session.camera_stall_timeout;
     gc_json["session_manager"] = sm;
   }
 

@@ -15,6 +15,7 @@
 #include <condition_variable>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -29,6 +30,7 @@
 #include "trossen_sdk/io/sink.hpp"
 #include "trossen_sdk/observer/observer_base.hpp"
 #include "trossen_sdk/runtime/scheduler.hpp"
+#include "trossen_sdk/runtime/stream_rates.hpp"
 #include "trossen_sdk/configuration/global_config.hpp"
 #include "trossen_sdk/configuration/types/runtime/session_manager_config.hpp"
 
@@ -413,14 +415,16 @@ public:
   *
   * Sleeps for the specified duration but checks g_stop_requested
   * periodically and returns early if stop is requested.
-  * Also, keeps a track of stats while monitoring the episode.
+  * Also, keeps a track of stats while monitoring the episode, prints a "[rates]" line of
+  * records per second per stream every stream_rates_interval, and watches the camera streams.
   *
   * @param update_interval How often to update stats (and print if enabled)
   * @param sleep_interval How long to sleep between checks
   * @param print_stats Whether to print stats to console (default: false)
   * @return UserAction::kContinue if completed normally,
   *         UserAction::kReRecord if re-record requested,
-  *         or UserAction::kStop if interrupted by Ctrl+C
+  *         or UserAction::kStop if interrupted by Ctrl+C, a recorded component faulted, or a
+  *         camera stream sent no frames for camera_stall_timeout
   */
   UserAction monitor_episode(
     std::chrono::duration<double> update_interval = std::chrono::milliseconds(500),
@@ -667,6 +671,28 @@ private:
 
   /// @brief Set once hardware_faulted_() has reported a fault.
   std::atomic<bool> hardware_fault_reported_{false};
+
+  /// @brief Records per stream since the last rate report, counted as producers emit them.
+  /// Shared with the emit callbacks, which can run until the producers have stopped.
+  std::shared_ptr<StreamRates> stream_rates_{std::make_shared<StreamRates>()};
+
+  /// @brief When each camera stream last delivered a frame in the current episode.
+  std::map<std::string, std::chrono::steady_clock::time_point> camera_last_frame_;
+
+  /// @brief Ids of the camera image streams the producers declare in get_stream_info(),
+  /// depth maps excluded (their pixels travel in the color stream's records).
+  std::vector<std::string> camera_stream_ids_() const;
+
+  /**
+   * @brief Take the per-stream counts, print them as a "[rates]" line when enabled, and
+   * update camera_last_frame_.
+   *
+   * @param now Time of this report
+   * @param window Time since the previous report
+   * @return Id of a camera stream with no frame for camera_stall_timeout, or "" if none
+   */
+  std::string report_stream_rates_(std::chrono::steady_clock::time_point now,
+                                   std::chrono::duration<double> window);
   // ── Session-control internals ──────────────────────────────────────────
 
   /// @brief Recording-loop phase used to resolve state-dependent events.
