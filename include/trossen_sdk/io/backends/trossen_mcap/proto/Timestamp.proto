@@ -37,4 +37,11 @@ message Timestamp {
 
   // Which clock the device field is expressed in
   DeviceClock device_clock = 4;
+
+  // The device's own counter for this sample, before any mapping onto a host clock,
+  // valid only when device_raw_clock is not DEVICE_CLOCK_NONE
+  google.protobuf.Timestamp device_raw = 5;
+
+  // Which clock the device_raw field is expressed in
+  DeviceClock device_raw_clock = 6;
 }

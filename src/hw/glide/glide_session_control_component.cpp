@@ -87,6 +87,14 @@ void GlideSessionControlComponent::configure(const nlohmann::json& config) {
     binding.arm_id = j.at("arm_id").get<std::string>();
     binding.bit    = j.at("bit").get<int>();
     binding.event  = event_from_name(j.at("event").get<std::string>());
+    const auto hold_ms = j.value("hold_ms", 0);
+    if (hold_ms < 0) {
+      throw std::invalid_argument(
+        "GlideSessionControlComponent '" + get_identifier() + "': button " +
+        std::to_string(binding.bit) + " on handle '" + binding.arm_id +
+        "' has a negative 'hold_ms'; use 0 to fire on the press");
+    }
+    binding.hold = std::chrono::milliseconds(hold_ms);
 
     // Two entries on one button would both fire from a single press, and the
     // claim table cannot see it: repeated identical claims from one component
@@ -161,6 +169,11 @@ void GlideSessionControlComponent::poll_once() {
     if (pressed == binding.was_pressed) {
       // Matches the confirmed state — any in-flight change was a transient.
       binding.pending = false;
+      // A hold binding fires once the confirmed press has lasted long enough.
+      if (pressed && !binding.fired && now - binding.pressed_at >= binding.hold) {
+        binding.fired = true;
+        if (event_cb_) event_cb_(binding.event);
+      }
       continue;
     }
 
@@ -176,10 +189,15 @@ void GlideSessionControlComponent::poll_once() {
 
     binding.was_pressed = pressed;
     binding.pending     = false;
+    binding.pressed_at  = binding.changed_at;
+    binding.fired       = false;
 
-    // Rising edge only: a held button is one intent, and release is not an
-    // event of its own.
-    if (pressed && event_cb_) event_cb_(binding.event);
+    // One event per press, on the press itself unless the binding needs a hold;
+    // release is not an event of its own.
+    if (pressed && binding.hold.count() == 0) {
+      binding.fired = true;
+      if (event_cb_) event_cb_(binding.event);
+    }
   }
 }
 
@@ -190,6 +208,7 @@ nlohmann::json GlideSessionControlComponent::get_info() const {
       {"arm_id", binding.arm_id},
       {"bit", binding.bit},
       {"event", event_name(binding.event)},
+      {"hold_ms", binding.hold.count()},
     });
   }
   return {

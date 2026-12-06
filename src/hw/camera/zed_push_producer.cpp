@@ -118,6 +118,7 @@ nlohmann::ordered_json ZedPushProducer::ZedPushProducerMetadata::get_stream_info
     {"pix_fmt", pix_fmt},
     {"is_depth_map", false},
     {"has_audio", has_audio}};
+  if (!calibration.empty()) info["cameras"][id]["calibration"] = calibration;
 
   if (has_right) {
     info["cameras"][ZedPushProducer::right_stream_id(id)] = info["cameras"][id];
@@ -206,6 +207,7 @@ ZedPushProducer::ZedPushProducer(
   metadata_.has_audio = false;
   metadata_.has_depth = use_depth_;
   metadata_.has_right = cfg_.capture_right;
+  metadata_.calibration = cam->get_calibration();
 
   std::cout << "[ZedPushProducer] Constructed for stream '"
             << cfg_.stream_id << "' (depth=" << (use_depth_ ? "on" : "off")

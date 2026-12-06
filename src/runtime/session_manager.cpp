@@ -151,18 +151,13 @@ void SessionManager::on_source_disconnect() {
 }
 
 UserAction SessionManager::stop_discarding_partial() {
-  // A session-control stop lands wherever the operator happened to be, so the
-  // episode in flight is a fragment of a demonstration. Downstream, a truncated
-  // episode is indistinguishable from a complete one — it just teaches the wrong
-  // thing — so throw it away rather than leave the caller's stop_episode() to
-  // save it. Discarding also ends the episode, so a caller that still does
-  // `if (is_episode_active()) stop_episode();` finds nothing to do.
-  //
-  // Ctrl+C deliberately does NOT come through here: it keeps saving the partial,
-  // because that is what every existing session does today.
+  // The session-control source disconnected, so nobody chose where the episode
+  // ends: throw the fragment away. Discarding also ends the episode, so a caller
+  // that still does `if (is_episode_active()) stop_episode();` finds nothing to
+  // do.
   if (is_episode_active()) {
-    std::cout << "\n[session] stop requested mid-episode; discarding the partial "
-                 "recording." << std::endl;
+    std::cout << "\n[session] session control lost mid-episode; discarding the "
+                 "partial recording." << std::endl;
     discard_current_episode();
   }
   return UserAction::kStop;
@@ -568,9 +563,6 @@ bool SessionManager::start_episode() {
     std::chrono::duration<double>(prep_end_time - prep_start_time).count();
   std::cout << "Episode " << next_episode_index_ << " started." << std::endl;
 
-  trossen::utils::announce(
-    "Episode " + std::to_string(next_episode_index_) + " started");
-
   // SDK-driven episode start: bring teleop mirrors up now that recording is live, and
   // notify components that the episode has started.
   for (auto& ctrl : teleop_controllers_) ctrl->teleop();
@@ -702,9 +694,6 @@ void SessionManager::teardown_episode(bool discard) {
       std::chrono::duration<double>(shutdown_end_time - shutdown_start_time).count();
     std::cout << "\nEpisode stopped. Total completed: " << total_episodes_completed_
               << ", Next index: " << next_episode_index_ << std::endl;
-
-    trossen::utils::announce(
-      "Episode " + std::to_string(finished_episode_index) + " complete");
 
     // Notify any threads waiting for auto-stop
     {
@@ -1020,6 +1009,26 @@ void SessionManager::print_stats_line(const SessionManager::Stats& stats) {
   std::cout << std::flush;
 }
 
+bool SessionManager::hardware_faulted_() {
+  if (hardware_fault_reported_.load()) return true;
+  auto check = [this](const std::shared_ptr<hw::HardwareComponent>& c) {
+    if (!c) return false;
+    const auto fault = c->session_fault();
+    if (fault.empty()) return false;
+    std::cerr << "\n[session] hardware '" << c->get_identifier() << "' failed: " << fault
+              << "; stopping the session and saving the episode in progress." << std::endl;
+    hardware_fault_reported_.store(true);
+    return true;
+  };
+  for (const auto& pt : producer_tasks_) {
+    if (check(pt.producer ? pt.producer->hardware() : nullptr)) return true;
+  }
+  for (const auto& ppe : push_producer_entries_) {
+    if (check(ppe.producer ? ppe.producer->hardware() : nullptr)) return true;
+  }
+  return false;
+}
+
 UserAction SessionManager::wait_for_reset() {
   // Reset signal flags for this wait cycle
   reset_signaled_.store(false);
@@ -1085,14 +1094,15 @@ UserAction SessionManager::wait_for_reset() {
     std::cout << "\nResetting environment — next episode in "
               << total_seconds << " seconds...\n"
               << "  (-> skip | <- re-record)\n";
-    trossen::utils::announce("Reset time");
 
     for (int i = total_seconds; i > 0; --i) {
+      if (hardware_faulted_()) return UserAction::kStop;
       if (trossen::utils::g_stop_requested || reset_signaled_.load()) break;
       if (source_disconnected_.load()) return UserAction::kStop;
       if (rerecord_requested_.load()) return UserAction::kReRecord;
       std::cout << "  " << i << "...\n";
       for (int ms = 0; ms < 10; ++ms) {
+        if (hardware_faulted_()) return UserAction::kStop;
         if (trossen::utils::g_stop_requested || reset_signaled_.load()) break;
         if (source_disconnected_.load()) return UserAction::kStop;
         if (rerecord_requested_.load()) return UserAction::kReRecord;
@@ -1108,12 +1118,12 @@ UserAction SessionManager::wait_for_reset() {
     // Infinite wait: block until keypress, signal, source event, or Ctrl+C
     std::cout << "\nWaiting for input...\n"
               << "  (-> continue | <- re-record)\n";
-    trossen::utils::announce("Reset time. Waiting for input.");
 
     while (!trossen::utils::g_stop_requested &&
            !reset_signaled_.load() &&
            !rerecord_requested_.load() &&
            !source_disconnected_.load()) {
+      if (hardware_faulted_()) return UserAction::kStop;
       auto source_action = drain_source_event();
       if (source_action == UserAction::kReRecord) return UserAction::kReRecord;
       if (source_action == UserAction::kStop) return UserAction::kStop;
@@ -1169,6 +1179,9 @@ UserAction SessionManager::monitor_episode(
       return stop_discarding_partial();
     }
 
+    // Failed hardware ends the session; the caller's shutdown() saves the episode.
+    if (hardware_faulted_()) return UserAction::kStop;
+
     // Drain any event pushed by the attached source. Coalescing means
     // we only see the most recent intent — good enough for human-scale
     // input and avoids cascades on slow loops.
@@ -1176,7 +1189,13 @@ UserAction SessionManager::monitor_episode(
       hw::session_control::SessionControlEvent::kNone);
     if (pending != hw::session_control::SessionControlEvent::kNone) {
       auto action = interpret_event(pending, Phase::kRecording);
-      if (action == UserAction::kStop) return stop_discarding_partial();
+      // A stop from the operator keeps the episode in flight: the caller's
+      // shutdown() saves it, as Ctrl+C does.
+      if (action == UserAction::kStop) {
+        std::cout << "\n[session] stop requested mid-episode; saving the partial "
+                     "recording." << std::endl;
+        return UserAction::kStop;
+      }
       if (action != UserAction::kContinue) return action;
       // kStart / kStopEarly in RECORDING both mean "stop current and
       // move on" — bubble up to the caller as kContinue so it calls

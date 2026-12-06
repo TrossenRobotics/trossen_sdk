@@ -38,7 +38,7 @@ namespace trossen::hw::glide {
  * {
  *   "buttons": [
  *     { "arm_id": "glide_left", "bit": 0, "event": "start" },
- *     { "arm_id": "glide_left", "bit": 1, "event": "stop_session" },
+ *     { "arm_id": "glide_left", "bit": 1, "event": "stop_session", "hold_ms": 1000 },
  *     { "arm_id": "glide_left", "bit": 2, "event": "rerecord" }
  *   ],
  *   "poll_rate_hz": 50.0,
@@ -47,7 +47,8 @@ namespace trossen::hw::glide {
  * @endcode
  *
  * Event names match `SessionControlEvent`: `start`, `stop_early`, `rerecord`,
- * `stop_session`. Bit assignments are configuration because the handle's button
+ * `stop_session`. `hold_ms` (default 0) makes a binding fire once after its
+ * button has been held that long instead of on the press. Bit assignments are configuration because the handle's button
  * bitmask layout is not documented anywhere the SDK can see it — see
  * `GlideBaseComponent` for the same reasoning, and `kGlideButtonCount` for the
  * physical cross the four bits form.
@@ -122,6 +123,16 @@ private:
     /// must persist through the debounce window before it counts.
     std::chrono::steady_clock::time_point changed_at{};
     bool pending{false};
+
+    /// How long the button must be held before the event fires; zero fires on
+    /// the press.
+    std::chrono::milliseconds hold{0};
+
+    /// When the confirmed press began, for `hold`.
+    std::chrono::steady_clock::time_point pressed_at{};
+
+    /// Whether this press has already fired its event.
+    bool fired{false};
   };
 
   /// Evaluate one polling step against the current snapshots. `poll_loop()`

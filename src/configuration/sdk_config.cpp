@@ -206,6 +206,7 @@ void SdkConfig::populate_global_config() const {
     bj["video_encoder"] = b.video_encoder;
     bj["video_codec"] = b.video_codec;
     bj["video_queue_frames"] = b.video_queue_frames;
+    bj["kit_file"] = b.kit_file;
     gc_json["trossen_mcap_backend"] = bj;
   }
 

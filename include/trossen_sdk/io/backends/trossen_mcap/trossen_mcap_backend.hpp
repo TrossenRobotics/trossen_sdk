@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <memory>
 #include <mutex>
@@ -97,6 +98,9 @@ public:
 
     /// @brief Number of IMU records written
     uint64_t imu_written{0};
+
+    /// @brief Number of log records written
+    uint64_t logs_written{0};
 
     /// @brief Number of image records written
     uint64_t images_written{0};
@@ -410,6 +414,26 @@ private:
   void write_imu_record(const data::ImuRecord& imu);
 
   /**
+   * @brief Write a captured log line to its channel and to the episode's log file, and
+   *        keep warnings and errors for the summary written at close
+   *
+   * @param log Log record to write
+   */
+  void write_log_record(const data::LogRecord& log);
+
+  /**
+   * @brief Get or create the channel for a log stream
+   *
+   * @param stream_id Log stream ID
+   * @return Channel, or nullptr if it could not be created
+   */
+  foxglove::RawChannel* ensure_log_channel(const std::string& stream_id);
+
+  /// @brief Write the warning and error summary as an MCAP metadata record, if any log
+  ///        line arrived this episode. Caller holds writer_mutex_.
+  void write_log_summary();
+
+  /**
    * @brief Register protobuf schemas once
    */
   void register_schemas_once();
@@ -471,6 +495,26 @@ private:
 
   /// @brief Map of IMU channels by stream ID
   std::unordered_map<std::string, foxglove::RawChannel> imu_channels_;
+
+  /// @brief Map of log channels by stream ID
+  std::unordered_map<std::string, foxglove::RawChannel> log_channels_;
+
+  /// @brief Serialised FileDescriptorSet for the Log protobuf schema
+  std::string schema_data_log_;
+
+  /// @brief The episode's log file beside the MCAP; opened on the first log line
+  std::ofstream log_file_;
+
+  /// @brief Log lines this episode, by level
+  uint64_t log_lines_{0};
+  uint64_t log_warnings_{0};
+  uint64_t log_errors_{0};
+
+  /// @brief Warning and error lines kept for the summary, each capped at
+  ///        kMaxSummaryLines_; the counts above stay exact
+  std::vector<std::string> summary_warnings_;
+  std::vector<std::string> summary_errors_;
+  static constexpr size_t kMaxSummaryLines_{1000};
 
   /// @brief Statistics about written records
   Stats stats_{};

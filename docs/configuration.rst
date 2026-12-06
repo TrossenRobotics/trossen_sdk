@@ -173,7 +173,10 @@ Supported producer types:
 
     - ``realsense_camera``: the mid-exposure sensor timestamp when the kernel exposes UVC metadata, otherwise the frame timestamp. Default ``true``.
     - ``zed_camera``: the center of exposure, on GMSL models (ZED X family) with ZED SDK 5.5 or newer. Default ``true``.
-    - ``trossen_arm``: the controller's sample time. Default ``false``.
+    - ``trossen_arm``: the controller's sample time, mapped onto the host realtime clock by the driver from the round trip of each exchange, with the controller's own counter in ``device_raw``.
+      Without a libtrossen_arm that has the clock sync, only ``device_raw`` is recorded. Default ``false``.
+    - ``trossen_base``: the controller's odometry sample time, mapped onto the host realtime clock by the driver. Default ``false``.
+    - ``trossen_base_imu`` always records the sample time, mapped onto the host realtime clock, with the controller's own counter in ``device_raw``.
     - ``opencv_camera`` and ``slate_base`` record no device time.
 
 Teleop

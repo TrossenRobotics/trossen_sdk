@@ -152,6 +152,8 @@ void TrossenBaseImuProducer::drain() {
     if (s.has_sample_time) {
       rec->ts.device = data::Timespec::from_ns(static_cast<uint64_t>(s.timestamp_ns));
       rec->ts.device_clock = data::DeviceClock::HostMapped;
+      rec->ts.device_raw = data::Timespec::from_ns(s.device_time_us * data::US_TO_NS);
+      rec->ts.device_raw_clock = data::DeviceClock::Uptime;
     }
 
     rec->orientation_x = s.orientation[0];

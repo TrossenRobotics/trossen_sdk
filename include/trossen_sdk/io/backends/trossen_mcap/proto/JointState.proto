@@ -2,6 +2,7 @@ syntax = "proto3";
 package trossen_sdk.msg;
 
 import "Timestamp.proto";
+import "google/protobuf/wrappers.proto";
 
 // Joint state message containing robot positions, velocities, and efforts
 message JointState {
@@ -19,4 +20,44 @@ message JointState {
 
   // Joint efforts in Nm or N
   repeated float efforts = 5;
+
+  // Optional fields: empty or unset when the producer does not report them.
+
+  // External efforts the controller estimates, in Nm or N
+  repeated float external_efforts = 6;
+  // Efforts the controller adds to compensate gravity and friction, in Nm or N
+  repeated float compensation_efforts = 7;
+  // Motor rotor temperatures in degrees Celsius
+  repeated float rotor_temperatures = 8;
+  // Motor driver temperatures in degrees Celsius
+  repeated float driver_temperatures = 9;
+  // Positions, velocities and efforts normalized by the controller
+  repeated float normalized_positions = 10;
+  repeated float normalized_velocities = 11;
+  repeated float normalized_efforts = 12;
+  // End effector pose in the base frame: x, y, z in m, then an angle-axis rotation in rad
+  repeated float cartesian_positions = 13;
+  // End effector twist in the base frame: m/s, then rad/s
+  repeated float cartesian_velocities = 14;
+  // External wrench at the end effector in the base frame: N, then Nm
+  repeated float cartesian_external_efforts = 15;
+  // Sample ID the device gave this sample, consecutive since it was configured; unset
+  // if the device does not number its samples
+  google.protobuf.UInt32Value device_sequence = 16;
+  // Inputs of the Glide handle on this arm; unset on an arm without one
+  GlideHandleInput glide_input = 17;
+}
+
+// Buttons and joystick of a Glide handle, as the handle reported them
+message GlideHandleInput {
+  bool button_top = 1;
+  bool button_left = 2;
+  bool button_bottom = 3;
+  bool button_right = 4;
+  bool joystick_pressed = 5;
+  // Joystick axes in [-1, 1]
+  float joystick_x = 6;
+  float joystick_y = 7;
+  bool button_led_fault = 8;
+  bool command_refused = 9;
 }

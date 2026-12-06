@@ -71,6 +71,8 @@ public:
     bool has_audio{false};
     bool has_depth{false};
     bool has_right{false};
+    /// @brief Factory calibration of the camera, from ZedCameraComponent
+    nlohmann::ordered_json calibration;
 
     nlohmann::ordered_json get_info() const override;
     nlohmann::ordered_json get_stream_info() const override;

@@ -35,7 +35,8 @@ public:
     /// @brief Logical stream identifier.
     std::string stream_id{"base"};
 
-    /// @brief Prefer a device timestamp when one is available.
+    /// @brief Record the controller's odometry sample time in `ts.device`, mapped onto
+    ///        the host realtime clock by the driver (HostMapped).
     bool use_device_time{false};
   };
 
@@ -71,7 +72,9 @@ public:
   ~TrossenBaseProducer() override = default;
 
   /**
-   * @brief Emit one Odometry2DRecord: measured pose, twist and lift velocity.
+   * @brief Emit one Odometry2DRecord: measured pose, twist and lift velocity, plus the
+   *        lift position, fused odometry, wheel modules, battery, radio inputs and
+   *        power hub.
    *
    * Runs on the scheduler thread while the component's servicing thread ticks
    * the same driver, so what it may touch is constrained — see the note in the
