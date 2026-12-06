@@ -17,6 +17,17 @@
 #include <string>
 #include <vector>
 
+// libtrossen_arm 1.15 and newer install their version here; 1.11 does not.
+#if __has_include("libtrossen_arm/trossen_arm_config.hpp")
+#include "libtrossen_arm/trossen_arm_config.hpp"
+#endif
+#if defined(DRIVER_VERSION_MAJOR) && \
+  (DRIVER_VERSION_MAJOR > 1 || (DRIVER_VERSION_MAJOR == 1 && DRIVER_VERSION_MINOR >= 15))
+#define TROSSEN_SDK_HAS_ARM_1_15_END_EFFECTORS 1
+#else
+#define TROSSEN_SDK_HAS_ARM_1_15_END_EFFECTORS 0
+#endif
+
 namespace trossen::hw::arm {
 
 namespace {
@@ -77,7 +88,7 @@ struct EndEffectorEntry {
 // qualified name is trossen_arm::StandardEndEffector.
 using SEE = trossen_arm::StandardEndEffector;
 
-const std::array<EndEffectorEntry, 11> kEndEffectors{{
+const EndEffectorEntry kEndEffectors[] = {
   {"wxai_v0_base",     &SEE::wxai_v0_base,     false, true},
   {"wxai_v0_leader",   &SEE::wxai_v0_leader,   true, true},
   {"wxai_v0_follower", &SEE::wxai_v0_follower, false, true},
@@ -89,7 +100,15 @@ const std::array<EndEffectorEntry, 11> kEndEffectors{{
   {"pro_base",      &SEE::pro_base,      false, true},
   {"pro_leader",    &SEE::pro_leader,    true, true},
   {"pro_follower",  &SEE::pro_follower,  false, true},
-}};
+#if TROSSEN_SDK_HAS_ARM_1_15_END_EFFECTORS
+  // Rivet hardware, from trossen_arm 1.15: a compliant follower gripper carrying a wrist
+  // ZED X Nano, and the Glide leaders' trigger grippers. They set the mass, inertia and gripper
+  // geometry the controller uses, so a Glide must not be configured as wxai_v0_leader.
+  {"pro_follower_compliant_zed_x_nano", &SEE::pro_follower_compliant_zed_x_nano, false, true},
+  {"glide_left_trigger",  &SEE::glide_left_trigger,  true, true},
+  {"glide_right_trigger", &SEE::glide_right_trigger, true, true},
+#endif
+};
 
 const EndEffectorEntry& resolve_end_effector(const std::string& name) {
   for (const auto& entry : kEndEffectors) {
