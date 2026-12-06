@@ -1,12 +1,14 @@
 /**
  * @file glide_arm_input_component.cpp
- * @brief Arm-driver input report → GlideSession reader.
+ * @brief Arm-driver input report → GlideSession reader (libtrossen_arm 1.15 and older).
  */
 
 #include "trossen_sdk/hw/glide/glide_arm_input_component.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
@@ -38,6 +40,44 @@ constexpr int kCenterToleranceCounts = (kJoystickMax - kJoystickMin) * 15 / 200;
 bool axis_centered(std::uint16_t raw) {
   constexpr int middle = (kJoystickMin + kJoystickMax) / 2;
   return std::abs(static_cast<int>(raw) - middle) <= kCenterToleranceCounts;
+}
+
+/// A stick axis normalized to [-1, 1] (libtrossen_arm 1.15), as the raw counts the rest of this
+/// layer works in: -1 is kJoystickMin, +1 is kJoystickMax, and the direction is unchanged. The
+/// Rivet LeRobot teleop on 1.15 firmware uses the same axis inverts as this SDK's Rivet config.
+std::uint16_t stick_counts(double normalized) {
+  const double clamped = std::clamp(normalized, -1.0, 1.0);
+  const double span = static_cast<double>(kJoystickMax - kJoystickMin);
+  return static_cast<std::uint16_t>(
+    std::lround(static_cast<double>(kJoystickMin) + (clamped + 1.0) * 0.5 * span));
+}
+
+/**
+ * @brief Reads one handle's joystick and buttons as a GlideInputSnapshot.
+ *
+ * libtrossen_arm 1.15 reports the handle as get_glide_handle_io_report(): the stick normalized
+ * to [-1, 1] and the four buttons by name. Older drivers report get_input_report(): raw stick
+ * counts and a button bitmask. Whichever the installed driver has is used, so this layer builds
+ * against either. Bits follow kGlideButtonCount's order: 0 top, 1 left, 2 bottom, 3 right.
+ */
+template <typename Driver>
+GlideInputSnapshot read_glide_inputs(Driver& driver) {
+  GlideInputSnapshot snapshot;
+  if constexpr (requires { driver.get_glide_handle_io_report(); }) {
+    const auto report = driver.get_glide_handle_io_report();
+    snapshot.joystick_x = stick_counts(report.joystick_x);
+    snapshot.joystick_y = stick_counts(report.joystick_y);
+    snapshot.buttons = (report.button_top_pressed ? 1u << 0 : 0u) |
+                       (report.button_left_pressed ? 1u << 1 : 0u) |
+                       (report.button_bottom_pressed ? 1u << 2 : 0u) |
+                       (report.button_right_pressed ? 1u << 3 : 0u);
+  } else {
+    const auto report = driver.get_input_report();
+    snapshot.joystick_x = report.joystick_x;
+    snapshot.joystick_y = report.joystick_y;
+    snapshot.buttons = report.buttons;
+  }
+  return snapshot;
 }
 
 }  // namespace
@@ -136,7 +176,7 @@ void GlideArmInputComponent::configure(const nlohmann::json& config) {
       std::uint16_t last_y = 0;
       try {
         while (true) {
-          const auto report = driver->get_input_report();
+          const GlideInputSnapshot report = read_glide_inputs(*driver);
           last_x = report.joystick_x;
           last_y = report.joystick_y;
           centered = axis_centered(last_x) && axis_centered(last_y);
@@ -193,12 +233,7 @@ void GlideArmInputComponent::configure(const nlohmann::json& config) {
         auto driver = component->get_hardware();
         if (!driver) return std::nullopt;
         try {
-          const auto report = driver->get_input_report();
-          GlideInputSnapshot snapshot;
-          snapshot.joystick_x = report.joystick_x;
-          snapshot.joystick_y = report.joystick_y;
-          snapshot.buttons    = report.buttons;
-          return snapshot;
+          return read_glide_inputs(*driver);
         } catch (const std::exception& e) {
           // Swallowed on purpose: this runs on the teleop mirror and
           // session-control poll threads, where an escaping throw would take
