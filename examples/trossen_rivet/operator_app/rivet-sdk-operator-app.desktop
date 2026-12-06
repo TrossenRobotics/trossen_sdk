@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Rivet operator app (SDK recorder)
+Comment=Touchscreen app for Rivet data collection with trossen_rivet (runs in tmux session sdk_operator)
+Exec=/home/trossen/rivet_sdk_collection_app/run_operator_app.sh
+X-GNOME-Autostart-enabled=true

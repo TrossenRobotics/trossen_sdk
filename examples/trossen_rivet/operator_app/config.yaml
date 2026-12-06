@@ -1,0 +1,64 @@
+# Rivet data collection app (SDK recorder): people, tasks, folders and the recorder.
+# Edit this file to add a person or a task. The app rereads it every time START NEW SESSION is pressed,
+# so there is no need to restart the app. A mistake here shows as a red message on the app screen.
+
+# Where real sessions are recorded before they move to the USB stick.
+collection_folder: ~/aktoria_sdk_collection
+# Where practice sessions are recorded; each practice session is deleted when it ends.
+practice_folder: ~/aktoria_sdk_practice
+
+# The trossen_rivet program and the robot config it runs with (IPs, camera serials, teleop values).
+recorder: ~/aktoria_sdk/trossen_sdk/build/examples/trossen_rivet
+robot_config: ~/aktoria_sdk/trossen_sdk/examples/trossen_rivet/config_rivet01.json
+
+# People shown on the "Who is recording?" page, in this order.
+people:
+  - Jasmine
+  - Ali
+  - Abhishek
+  - Conor
+  - Cody
+  - Shantanu
+  - Nupur
+  - Brandon G-F
+  - Luke
+  - Justin
+  - Adrian
+
+# Tasks shown on the "Which task?" page, in this order.
+#   id                lowercase letters, digits and _; becomes part of the dataset name (rivet_<id>_<person>_<time>)
+#   name              short name on the task button
+#   text              the task description saved in every episode's MCAP metadata (task_description)
+#   episode_s         seconds of recording per episode
+#   reset_s           seconds of reset between episodes (the operator can skip it early)
+#   episode_choices   episode counts offered for one session; the smallest is the minimum per session
+#   default_episodes  the count selected when the page opens; must be one of episode_choices
+tasks:
+  - id: towel_fold
+    name: Bin + towel folding
+    text: Pick up the bin from the floor, place it on the table, and fold each towel.
+    episode_s: 300
+    reset_s: 120
+    episode_choices: [1, 2, 3, 4, 5, 6]
+    default_episodes: 6
+  - id: parts_tool_sort
+    name: Sort 3D printed parts + tools
+    text: Pick up the 3D printed parts and tools and place each one into its correct bin on the nearby table.
+    episode_s: 300
+    reset_s: 60
+    episode_choices: [1, 2, 3, 4, 5, 6]
+    default_episodes: 6
+  - id: bulb_into_holder
+    name: Light bulb into holder
+    text: Pick up the light bulb and screw it into the bulb holder.
+    episode_s: 300
+    reset_s: 60
+    episode_choices: [1, 2, 3, 4, 5, 6]
+    default_episodes: 6
+  - id: dishes_to_cabinet
+    name: Dishes table -> cabinet
+    text: Pick up the bowls, cups and other dishes from the kitchen table and put them in the cabinet.
+    episode_s: 420
+    reset_s: 120
+    episode_choices: [1, 2, 3, 4, 5, 6]
+    default_episodes: 6

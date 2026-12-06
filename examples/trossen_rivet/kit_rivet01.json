@@ -1,0 +1,139 @@
+{
+    "robot_name": "rivet_01",
+    "streams": {
+        "follower_left": {
+            "measured": true,
+            "joint_names": ["joint_0", "joint_1", "joint_2", "joint_3", "joint_4", "joint_5", "joint_6"],
+            "position_units": ["rad", "rad", "rad", "rad", "rad", "rad", "m"],
+            "velocity_units": ["rad/s", "rad/s", "rad/s", "rad/s", "rad/s", "rad/s", "m/s"],
+            "effort_units": ["N*m", "N*m", "N*m", "N*m", "N*m", "N*m", "N"]
+        },
+        "follower_right": {
+            "measured": true,
+            "joint_names": ["joint_0", "joint_1", "joint_2", "joint_3", "joint_4", "joint_5", "joint_6"],
+            "position_units": ["rad", "rad", "rad", "rad", "rad", "rad", "m"],
+            "velocity_units": ["rad/s", "rad/s", "rad/s", "rad/s", "rad/s", "rad/s", "m/s"],
+            "effort_units": ["N*m", "N*m", "N*m", "N*m", "N*m", "N*m", "N"]
+        },
+        "glide_left": {
+            "operator_input": true,
+            "joint_names": ["joint_0", "joint_1", "joint_2", "joint_3", "joint_4", "joint_5", "trigger"],
+            "position_units": ["rad", "rad", "rad", "rad", "rad", "rad", "rad"],
+            "glide_input": "joystick_x and joystick_y, unitless -1 to 1 as the handle reports them, before deadzone and inversion; button_top, button_left, button_bottom, button_right and joystick_pressed as booleans"
+        },
+        "glide_right": {
+            "operator_input": true,
+            "joint_names": ["joint_0", "joint_1", "joint_2", "joint_3", "joint_4", "joint_5", "trigger"],
+            "position_units": ["rad", "rad", "rad", "rad", "rad", "rad", "rad"],
+            "glide_input": "joystick_x and joystick_y, unitless -1 to 1 as the handle reports them, before deadzone and inversion; button_top, button_left, button_bottom, button_right and joystick_pressed as booleans"
+        },
+        "follower_left_command": {
+            "command": true,
+            "joint_names": ["joint_0", "joint_1", "joint_2", "joint_3", "joint_4", "joint_5", "joint_6"],
+            "position_units": ["rad", "rad", "rad", "rad", "rad", "rad", "m"],
+            "recorded": "the position goal sent to the arm, after scaling and clamping"
+        },
+        "follower_right_command": {
+            "command": true,
+            "joint_names": ["joint_0", "joint_1", "joint_2", "joint_3", "joint_4", "joint_5", "joint_6"],
+            "position_units": ["rad", "rad", "rad", "rad", "rad", "rad", "m"],
+            "recorded": "the position goal sent to the arm, after scaling and clamping"
+        },
+        "trossen_base_command": {
+            "command": true,
+            "position_names": ["lift_position"],
+            "position_units": ["m"],
+            "velocity_names": ["linear", "angular", "lift", "lateral"],
+            "velocity_units": ["m/s", "rad/s", "m/s", "m/s"],
+            "recorded": "the base velocity and lift goal sent to the base, after limits"
+        },
+        "trossen_base": {
+            "measured": true,
+            "pose_units": {"x": "m", "y": "m", "theta": "rad"},
+            "twist_units": {"linear_x": "m/s", "linear_y": "m/s", "angular_z": "rad/s"},
+            "lift_position_units": "m"
+        },
+        "trossen_base_imu": {
+            "measured": true,
+            "rate_hz": 237,
+            "angular_velocity_units": "rad/s",
+            "linear_acceleration_units": "m/s^2",
+            "orientation": "unit quaternion"
+        }
+    },
+    "command_mapping": {
+        "arm_joints": {
+            "mode": "absolute",
+            "scaling": "Glide joint_0 to joint_5 copied 1:1 to the follower joint of the same index, then clamped",
+            "follower_left_position_min": [-1.1, null, null, -1.5358897, -1.5358897, -3.1066861, 0.0],
+            "follower_left_position_max": [0.8, 3.1066861, 2.3212879, 1.5358897, 1.5358897, 3.1066861, 0.044],
+            "follower_right_position_min": [-0.8, null, null, -1.5358897, -1.5358897, -3.1066861, 0.0],
+            "follower_right_position_max": [1.1, 3.1066861, 2.3212879, 1.5358897, 1.5358897, 3.1066861, 0.044],
+            "note_null": "null means the arm's own joint limit applies"
+        },
+        "gripper": {
+            "mode": "absolute",
+            "scaling": "gripper_m = trigger_rad * 0.044 / 0.524, clamped to 0 to 0.044 m",
+            "trigger_input_max_rad": 0.524,
+            "gripper_output_max_m": 0.044
+        },
+        "base_translation": {
+            "mode": "velocity",
+            "source": "glide_left joystick_y (forward, inverted) and joystick_x (lateral, inverted)",
+            "max_mps": 0.5,
+            "deadzone": 0.05
+        },
+        "base_rotation": {
+            "mode": "velocity",
+            "source": "glide_right joystick_x",
+            "max_rps": 1.0,
+            "deadzone": 0.2
+        },
+        "lift": {
+            "mode": "incremental",
+            "source": "glide_right button_top up, button_bottom down, while held",
+            "rate_mps": 0.2,
+            "position_min_m": 0.0,
+            "position_max_m": 0.86,
+            "staged_position_m": 0.5
+        }
+    },
+    "gripper_range": {
+        "joint": "joint_6 of follower_left and follower_right",
+        "closed_m": 0.0,
+        "open_m": 0.044,
+        "closure": "closure = 1 - position_m / 0.044 (0 open, 1 closed)"
+    },
+    "cameras": {
+        "camera_main": {
+            "model": "ZED X Mini",
+            "mount": "head",
+            "shutter": "global",
+            "resolution": [1920, 1200],
+            "fps": 30,
+            "stereo": "left and right from one grab, rectified, right eye on camera_main_right"
+        },
+        "camera_left": {
+            "model": "ZED X Nano",
+            "mount": "follower_left wrist",
+            "shutter": "global",
+            "resolution": [1920, 1200],
+            "fps": 30
+        },
+        "camera_right": {
+            "model": "ZED X Nano",
+            "mount": "follower_right wrist",
+            "shutter": "global",
+            "resolution": [1920, 1200],
+            "fps": 30
+        }
+    },
+    "rates_hz": {
+        "teleop": 1000,
+        "arms_and_glides_recorded": 60,
+        "arm_commands_recorded": 60,
+        "base_and_base_command_recorded": 30,
+        "cameras": 30,
+        "base_imu": 237
+    }
+}

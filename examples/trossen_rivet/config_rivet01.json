@@ -1,0 +1,336 @@
+{
+    "robot_name": "rivet_01",
+    "hardware": {
+        "arms": {
+            "glide_left": {
+                "ip_address": "192.168.2.2",
+                "model": "glide_left",
+                "end_effector": "glide_left_trigger",
+                "actuated": false,
+                "gripper_force_feedback": false,
+                "gripper_input_max": 0.524,
+                "gripper_output_max": 0.044
+            },
+            "glide_right": {
+                "ip_address": "192.168.2.3",
+                "model": "glide_right",
+                "end_effector": "glide_right_trigger",
+                "actuated": false,
+                "gripper_force_feedback": false,
+                "gripper_input_max": 0.524,
+                "gripper_output_max": 0.044
+            },
+            "follower_left": {
+                "ip_address": "192.168.1.4",
+                "model": "pro",
+                "end_effector": "pro_follower_compliant_zed_x_nano",
+                "write_moving_time_s": 0.3,
+                "staging_time_s": 2.0,
+                "smoothing_enabled": true,
+                "smoothing_gripper": false,
+                "smoothing_min_cutoff_hz": 1.0,
+                "smoothing_beta": 0.9,
+                "smoothing_d_cutoff_hz": 1.0,
+                "command_position_min": [
+                    -1.1,
+                    null,
+                    null,
+                    -1.5358897,
+                    -1.5358897,
+                    -3.1066861,
+                    0.0
+                ],
+                "command_position_max": [
+                    0.8,
+                    3.1066861,
+                    2.3212879,
+                    1.5358897,
+                    1.5358897,
+                    3.1066861,
+                    0.044
+                ],
+                "staged_position": [
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -0.785,
+                    0.0
+                ]
+            },
+            "follower_right": {
+                "ip_address": "192.168.1.5",
+                "model": "pro",
+                "end_effector": "pro_follower_compliant_zed_x_nano",
+                "write_moving_time_s": 0.3,
+                "staging_time_s": 2.0,
+                "smoothing_enabled": true,
+                "smoothing_gripper": false,
+                "smoothing_min_cutoff_hz": 1.0,
+                "smoothing_beta": 0.9,
+                "smoothing_d_cutoff_hz": 1.0,
+                "command_position_min": [
+                    -0.8,
+                    null,
+                    null,
+                    -1.5358897,
+                    -1.5358897,
+                    -3.1066861,
+                    0.0
+                ],
+                "command_position_max": [
+                    1.1,
+                    3.1066861,
+                    2.3212879,
+                    1.5358897,
+                    1.5358897,
+                    3.1066861,
+                    0.044
+                ],
+                "staged_position": [
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.785,
+                    0.0
+                ]
+            }
+        },
+        "controls": {
+            "glide_inputs": {
+                "type": "glide_arm_input",
+                "arms": [
+                    "glide_left",
+                    "glide_right"
+                ]
+            },
+            "base_leader": {
+                "type": "glide_base",
+                "translation": {
+                    "arm_id": "glide_left",
+                    "forward_source": "joystick_y",
+                    "forward_invert": true,
+                    "lateral_source": "joystick_x",
+                    "lateral_invert": true,
+                    "max": 0.5,
+                    "deadzone": 0.05
+                },
+                "axes": {
+                    "angular": {
+                        "arm_id": "glide_right",
+                        "source": "joystick_x",
+                        "invert": false,
+                        "max": 1.0,
+                        "deadzone": 0.2
+                    },
+                    "lift": {
+                        "arm_id": "glide_right",
+                        "source": "buttons",
+                        "up_bit": 0,
+                        "down_bit": 2,
+                        "max": 0.2
+                    }
+                }
+            },
+            "session_control": {
+                "type": "glide_session_control",
+                "poll_rate_hz": 50.0,
+                "debounce_ms": 40,
+                "buttons": [
+                    {
+                        "arm_id": "glide_left",
+                        "bit": 3,
+                        "event": "start"
+                    },
+                    {
+                        "arm_id": "glide_left",
+                        "bit": 1,
+                        "event": "rerecord"
+                    },
+                    {
+                        "arm_id": "glide_left",
+                        "bit": 0,
+                        "event": "stop_session",
+                        "hold_ms": 1000
+                    }
+                ]
+            }
+        },
+        "mobile_base": {
+            "type": "trossen_base",
+            "max_linear_mps": 0.5,
+            "max_angular_rps": 1.0,
+            "max_lift_mps": 0.2,
+            "home_on_configure": true,
+            "command_timeout_ms": 100.0,
+            "lift_control": "position",
+            "lift_position_min": 0.0,
+            "lift_position_max": 0.86,
+            "lift_staged_position": 0.5,
+            "reset_odometry_on_episode": true,
+            "use_lidar": true
+        },
+        "cameras": [
+            {
+                "id": "camera_main",
+                "type": "zed_camera",
+                "serial_number": "57315038",
+                "resolution": "HD1200",
+                "fps": 30,
+                "use_depth": false,
+                "capture_right": true
+            },
+            {
+                "id": "camera_left",
+                "type": "zed_camera",
+                "serial_number": "94032439",
+                "resolution": "HD1200",
+                "fps": 30,
+                "use_depth": false
+            },
+            {
+                "id": "camera_right",
+                "type": "zed_camera",
+                "serial_number": "90990657",
+                "resolution": "HD1200",
+                "fps": 30,
+                "use_depth": false
+            }
+        ]
+    },
+    "teleop": {
+        "enabled": true,
+        "rate_hz": 1000.0,
+        "pairs": [
+            {
+                "leader": "glide_left",
+                "follower": "follower_left",
+                "space": "joint"
+            },
+            {
+                "leader": "glide_right",
+                "follower": "follower_right",
+                "space": "joint"
+            },
+            {
+                "leader": "base_leader",
+                "follower": "trossen_base",
+                "space": "base"
+            }
+        ]
+    },
+    "producers": [
+        {
+            "type": "trossen_arm",
+            "hardware_id": "follower_left",
+            "stream_id": "follower_left",
+            "poll_rate_hz": 60.0,
+            "use_device_time": true
+        },
+        {
+            "type": "trossen_arm",
+            "hardware_id": "follower_right",
+            "stream_id": "follower_right",
+            "poll_rate_hz": 60.0,
+            "use_device_time": true
+        },
+        {
+            "type": "trossen_arm",
+            "hardware_id": "glide_left",
+            "stream_id": "glide_left",
+            "poll_rate_hz": 60.0,
+            "use_device_time": true
+        },
+        {
+            "type": "trossen_arm",
+            "hardware_id": "glide_right",
+            "stream_id": "glide_right",
+            "poll_rate_hz": 60.0,
+            "use_device_time": true
+        },
+        {
+            "type": "trossen_base",
+            "hardware_id": "trossen_base",
+            "stream_id": "trossen_base",
+            "poll_rate_hz": 30.0,
+            "use_device_time": true
+        },
+        {
+            "type": "trossen_base_imu",
+            "hardware_id": "trossen_base",
+            "stream_id": "trossen_base_imu",
+            "poll_rate_hz": 100.0
+        },
+        {
+            "type": "zed_camera",
+            "hardware_id": "camera_main",
+            "stream_id": "camera_main",
+            "poll_rate_hz": 30.0,
+            "encoding": "bgr8",
+            "use_device_time": true
+        },
+        {
+            "type": "zed_camera",
+            "hardware_id": "camera_left",
+            "stream_id": "camera_left",
+            "poll_rate_hz": 30.0,
+            "encoding": "bgr8",
+            "use_device_time": true
+        },
+        {
+            "type": "zed_camera",
+            "hardware_id": "camera_right",
+            "stream_id": "camera_right",
+            "poll_rate_hz": 30.0,
+            "encoding": "bgr8",
+            "use_device_time": true
+        },
+        {
+            "type": "teleop_command",
+            "hardware_id": "follower_left",
+            "stream_id": "follower_left_command",
+            "poll_rate_hz": 60.0
+        },
+        {
+            "type": "teleop_command",
+            "hardware_id": "follower_right",
+            "stream_id": "follower_right_command",
+            "poll_rate_hz": 60.0
+        },
+        {
+            "type": "teleop_command",
+            "hardware_id": "trossen_base",
+            "stream_id": "trossen_base_command",
+            "poll_rate_hz": 30.0
+        },
+        {
+            "type": "host_health",
+            "stream_id": "host_health",
+            "poll_rate_hz": 1.0
+        },
+        {
+            "type": "log_capture",
+            "stream_id": "session"
+        }
+    ],
+    "backend": {
+        "root": "~/trossen_data",
+        "dataset_id": "rivet01_sdk_teleop_test",
+        "compression": "",
+        "chunk_size_bytes": 4194304,
+        "image_encoding": "video",
+        "video_codec": "h265",
+        "video_keyframe_interval": 2,
+        "video_bitrate_kbps": 18000,
+        "kit_file": "~/aktoria_sdk/trossen_sdk/examples/trossen_rivet/kit_rivet01.json"
+    },
+    "session": {
+        "max_duration": 30.0,
+        "max_episodes": 5,
+        "backend_type": "trossen_mcap",
+        "reset_duration": 5.0
+    }
+}
