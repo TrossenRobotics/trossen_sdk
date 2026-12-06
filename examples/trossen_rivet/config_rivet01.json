@@ -323,7 +323,7 @@
         "chunk_size_bytes": 4194304,
         "image_encoding": "video",
         "video_codec": "h265",
-        "video_keyframe_interval": 2,
+        "video_keyframe_interval": 30,
         "video_bitrate_kbps": 18000,
         "kit_file": "~/rivet_sdk/trossen_sdk/examples/trossen_rivet/kit_rivet01.json"
     },
