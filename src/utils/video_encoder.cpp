@@ -35,8 +35,9 @@ extern "C" {
 namespace trossen::utils {
 namespace {
 
-/// @brief Candidate name for Jetson's hardware H.264 encoder (the GStreamer element's name).
+/// @brief Candidate names for Jetson's hardware encoders (the GStreamer elements' names).
 constexpr char kJetsonH264[] = "nvv4l2h264enc";
+constexpr char kJetsonH265[] = "nvv4l2h265enc";
 
 /**
  * @brief Hardware-first candidate encoder names to try for a codec, in order.
@@ -53,7 +54,11 @@ const std::vector<std::string>& probe_order(VideoCodec codec) {
       kJetsonH264,
 #endif
       "h264_nvenc", "h264_vaapi", "libx264"};
-  static const std::vector<std::string> h265_candidates{"hevc_nvenc", "hevc_vaapi", "libx265"};
+  static const std::vector<std::string> h265_candidates{
+#ifdef TROSSEN_HAVE_GST_VIDEO_ENCODE
+      kJetsonH265,  // color only; create() skips it for lossless depth
+#endif
+      "hevc_nvenc", "hevc_vaapi", "libx265"};
 
   switch (codec) {
     case VideoCodec::H264:
@@ -83,9 +88,9 @@ std::vector<std::string> resolve_candidates(const VideoEncoder::Params& params) 
   const bool is_h264 = params.codec == VideoCodec::H264;
 
   if (requested == "jetson" || requested == "nvv4l2") {
-    // H264 only: Jetson's encoder has no lossless 12-bit mode for the H265 depth path.
-    if (!is_h264) return {};
-    return {kJetsonH264};
+    // Color only: Jetson's encoder has no lossless 12-bit mode for the H265 depth path.
+    if (params.lossless) return {};
+    return {is_h264 ? kJetsonH264 : kJetsonH265};
   }
   if (requested == "nvenc") {
     return {is_h264 ? "h264_nvenc" : "hevc_nvenc"};
@@ -179,13 +184,14 @@ std::string pop_gst_error(GstElement* pipeline) {
 }
 
 /**
- * @brief True if Annex B data holds at least one coded slice (NAL type 1 or 5).
+ * @brief True if Annex B data holds at least one coded slice: NAL type 1 or 5 in H264, a VCL
+ *        NAL (type 0 to 31) in H265.
  *
  * The encoder may emit SPS/PPS as a buffer of their own ahead of the first IDR. Such a buffer
  * is not a frame, so encode() keeps pulling until a slice arrives; otherwise frame N would get
  * frame N-1's packet and the recorder's frame pairing would drift by one.
  */
-bool contains_slice(std::span<const std::byte> data) {
+bool contains_slice(std::span<const std::byte> data, VideoCodec codec) {
   for (size_t i = 0; i + 3 < data.size(); ++i) {
     if (data[i] != std::byte{0} || data[i + 1] != std::byte{0}) continue;
     size_t header = 0;
@@ -197,6 +203,11 @@ bool contains_slice(std::span<const std::byte> data) {
       continue;
     }
     if (header >= data.size()) break;
+    if (codec == VideoCodec::H265) {
+      const int nal_type = (static_cast<int>(data[header]) >> 1) & 0x3F;
+      if (nal_type < 32) return true;
+      continue;
+    }
     const int nal_type = static_cast<int>(data[header] & std::byte{0x1F});
     if (nal_type == 1 || nal_type == 5) return true;
   }
@@ -207,7 +218,8 @@ bool contains_slice(std::span<const std::byte> data) {
  * @brief The gst_parse_launch() description of the Jetson encode pipeline.
  *
  * I420 frames in system memory go to nvvidconv, which copies them into NVMM (the hardware
- * engines' buffer memory) as NV12 on the VIC engine, then to nvv4l2h264enc on the NVENC engine.
+ * engines' buffer memory) as NV12 on the VIC engine, then to nvv4l2h264enc or nvv4l2h265enc on
+ * the NVENC engine.
  * The appsink takes byte-stream, access-unit-aligned output: Annex B, one buffer per frame.
  *
  *  - insert-sps-pps: repeat parameter sets on every IDR, as CompressedVideo and remux need.
@@ -220,6 +232,7 @@ bool contains_slice(std::span<const std::byte> data) {
  */
 std::string jetson_pipeline_description(const VideoEncoder::Params& params) {
   const std::string gop = std::to_string(params.gop_size);
+  const bool h265 = params.codec == VideoCodec::H265;
   return "appsrc name=src format=time is-live=false do-timestamp=false "
          "caps=\"video/x-raw,format=I420,width=" + std::to_string(params.width) +
          ",height=" + std::to_string(params.height) +
@@ -228,10 +241,12 @@ std::string jetson_pipeline_description(const VideoEncoder::Params& params) {
          // Standalone caps filters must be unquoted: the parser takes quotes only around a
          // property value (as for appsrc's caps= above) and rejects a quoted filter outright.
          "! video/x-raw(memory:NVMM),format=NV12 "
-         "! nvv4l2h264enc bitrate=" + std::to_string(params.bitrate_kbps * 1000) +
+         "! " + std::string(h265 ? kJetsonH265 : kJetsonH264) +
+         " bitrate=" + std::to_string(params.bitrate_kbps * 1000) +
          " control-rate=1 iframeinterval=" + gop + " idrinterval=" + gop +
          " insert-sps-pps=true num-B-Frames=0 maxperf-enable=true "
-         "! video/x-h264,stream-format=byte-stream,alignment=au "
+         "! " + std::string(h265 ? "video/x-h265" : "video/x-h264") +
+         ",stream-format=byte-stream,alignment=au "
          "! appsink name=sink sync=false async=false max-buffers=0 emit-signals=false";
 }
 
@@ -264,10 +279,11 @@ struct VideoEncoder::Impl {
   AVCodecContext* ctx = nullptr;   ///< Open encoder state, allocated against `codec`.
   AVFrame* frame = nullptr;        ///< Reusable frame buffer passed to avcodec_send_frame().
   AVPacket* packet = nullptr;      ///< Reusable packet buffer filled by avcodec_receive_packet().
-  SwsContext* sws = nullptr;       ///< BGR->YUV420P converter for H264; unused (nullptr) for H265.
+  SwsContext* sws = nullptr;       ///< BGR->YUV420P converter for color; unused (nullptr) for depth.
   int64_t pts = 0;                 ///< Monotonically increasing presentation timestamp.
   std::string encoder_name;        ///< Resolved encoder name (e.g. "libx264", "nvv4l2h264enc").
   VideoCodec video_codec = VideoCodec::H264;  ///< Which codec this encoder was opened for.
+  bool depth = false;              ///< Lossless 12-bit depth input (gray12le) instead of BGR8.
   int width = 0;                   ///< Frame width every encode() input must match.
   int height = 0;                  ///< Frame height every encode() input must match.
   int fps = 30;                    ///< Nominal rate, for the Jetson path's buffer timestamps.
@@ -332,8 +348,8 @@ std::unique_ptr<VideoEncoder> VideoEncoder::create(const Params& params) {
     std::cerr << "VideoEncoder::create: lossless mode requires H265\n";
     return nullptr;
   }
-  if (params.codec == VideoCodec::H264 && (params.width % 2 != 0 || params.height % 2 != 0)) {
-    std::cerr << "VideoEncoder::create: H264 requires even width/height\n";
+  if (!params.lossless && (params.width % 2 != 0 || params.height % 2 != 0)) {
+    std::cerr << "VideoEncoder::create: color video requires even width/height\n";
     return nullptr;
   }
 
@@ -355,8 +371,8 @@ std::unique_ptr<VideoEncoder> VideoEncoder::create(const Params& params) {
   // order. Depth has no "color" to subsample: each pixel is a single quantized 12-bit code from
   // depth_quantization.hpp, so this format stores every value at full resolution and full
   // precision, which lossless HEVC12 encoding then preserves exactly.
-  const AVPixelFormat pix_fmt =
-      params.codec == VideoCodec::H264 ? AV_PIX_FMT_YUV420P : AV_PIX_FMT_GRAY12LE;
+  // Depth is the only lossless stream; color, whether H264 or H265, is YUV420P.
+  const AVPixelFormat pix_fmt = params.lossless ? AV_PIX_FMT_GRAY12LE : AV_PIX_FMT_YUV420P;
 
   // These two will hold the encoder we actually end up opening, once the loop below finds one
   // that works. They start null; if the loop never succeeds, they stay null, and we bail out below.
@@ -376,10 +392,12 @@ std::unique_ptr<VideoEncoder> VideoEncoder::create(const Params& params) {
 #ifdef TROSSEN_HAVE_GST_VIDEO_ENCODE
     // Jetson's hardware encoder is not a libavcodec codec, so it is opened here as a GStreamer
     // pipeline and returned directly; everything below this block is libavcodec-only.
-    if (name == kJetsonH264) {
-      // Absent plugins are the normal case on anything but a Jetson: skip quietly.
-      if (params.codec != VideoCodec::H264 || !gst_ready() || !has_gst_element(kJetsonH264) ||
-          !has_gst_element("nvvidconv")) {
+    if (name == kJetsonH264 || name == kJetsonH265) {
+      // Each element encodes one codec, and neither does lossless depth. Absent plugins are
+      // the normal case on anything but a Jetson: skip quietly.
+      const bool element_is_h265 = name == kJetsonH265;
+      if (params.lossless || element_is_h265 != (params.codec == VideoCodec::H265) ||
+          !gst_ready() || !has_gst_element(name.c_str()) || !has_gst_element("nvvidconv")) {
         continue;
       }
       // Owning the pipeline through an Impl from the start means every early `continue` below
@@ -425,12 +443,12 @@ std::unique_ptr<VideoEncoder> VideoEncoder::create(const Params& params) {
         continue;
       }
 
-      impl->encoder_name = kJetsonH264;
+      impl->encoder_name = name;
       impl->video_codec = params.codec;
       impl->width = params.width;
       impl->height = params.height;
       impl->fps = params.fps;
-      std::cout << "  [ok] Video encoder '" << kJetsonH264 << "' (" << params.width << "x"
+      std::cout << "  [ok] Video encoder '" << name << "' (" << params.width << "x"
                 << params.height << " @ " << params.fps << " fps)\n";
       return std::unique_ptr<VideoEncoder>(new VideoEncoder(std::move(impl)));
     }
@@ -466,8 +484,8 @@ std::unique_ptr<VideoEncoder> VideoEncoder::create(const Params& params) {
     // Settings every encoder needs, regardless of family:
     candidate_ctx->width = params.width;
     candidate_ctx->height = params.height;
-    // pix_fmt isn't a Params field: it's a strict, always-1:1 consequence of codec (H264 always
-    // means YUV420P color, H265 always means GRAY12LE depth), not an independent policy choice
+    // pix_fmt isn't a Params field: it's a strict, always-1:1 consequence of `lossless` (lossless
+    // always means GRAY12LE depth, otherwise YUV420P color), not an independent policy choice
     // like depth_quantization's range/log parameters. Exposing it would only let callers build
     // invalid combinations this SDK never actually uses.
     candidate_ctx->pix_fmt = pix_fmt;
@@ -591,11 +609,11 @@ std::unique_ptr<VideoEncoder> VideoEncoder::create(const Params& params) {
     return nullptr;
   }
 
-  // Only H264 color needs a converter: incoming frames arrive as raw BGR (one interleaved plane,
-  // 8 bits/channel) and must be converted into YUV420P before encoding. H265 depth frames are
+  // Only color needs a converter: incoming frames arrive as raw BGR (one interleaved plane,
+  // 8 bits/channel) and must be converted into YUV420P before encoding. Depth frames are
   // already gray12le, so encode() will copy the quantized codes straight into the frame's single
   // plane. No conversion is needed, so sws stays null.
-  if (params.codec == VideoCodec::H264) {
+  if (!params.lossless) {
     sws = sws_getContext(params.width, params.height, AV_PIX_FMT_BGR24, params.width,
                           params.height, AV_PIX_FMT_YUV420P, SWS_BILINEAR, nullptr, nullptr,
                           nullptr);
@@ -617,6 +635,7 @@ std::unique_ptr<VideoEncoder> VideoEncoder::create(const Params& params) {
   impl->sws = sws;
   impl->encoder_name = codec->name;
   impl->video_codec = params.codec;
+  impl->depth = params.lossless;
   impl->width = params.width;
   impl->height = params.height;
   impl->fps = params.fps;
@@ -638,7 +657,7 @@ VideoEncoder::EncodedFrame VideoEncoder::encode(const uint8_t* data, size_t size
   // encoder for: BGR8 color is 3 bytes per pixel, packed 12-bit depth codes are 2 bytes per
   // pixel (stored in a 16-bit little-endian container). Rejecting a mismatched buffer here,
   // before touching any FFmpeg call, turns a caller bug into a clear error instead of a crash.
-  const bool is_depth = impl.video_codec == VideoCodec::H265;
+  const bool is_depth = impl.depth;
   const size_t bytes_per_pixel = is_depth ? 2 : 3;
   const size_t expected_size =
       static_cast<size_t>(impl.width) * static_cast<size_t>(impl.height) * bytes_per_pixel;
@@ -710,13 +729,13 @@ VideoEncoder::EncodedFrame VideoEncoder::encode(const uint8_t* data, size_t size
         result.data.insert(result.data.end(), bytes, bytes + output_map.size);
         // DELTA_UNIT marks a frame that depends on earlier ones; its absence is a keyframe.
         if (!GST_BUFFER_FLAG_IS_SET(output, GST_BUFFER_FLAG_DELTA_UNIT) &&
-            contains_slice({bytes, output_map.size})) {
+            contains_slice({bytes, output_map.size}, impl.video_codec)) {
           result.is_keyframe = true;
         }
         gst_buffer_unmap(output, &output_map);
       }
       gst_sample_unref(sample);
-      if (contains_slice(result.data)) return result;
+      if (contains_slice(result.data, impl.video_codec)) return result;
     }
   }
 #endif
