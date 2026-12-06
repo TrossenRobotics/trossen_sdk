@@ -186,7 +186,7 @@
             {
                 "id": "camera_left",
                 "type": "zed_camera",
-                "serial_number": "96568547",
+                "serial_number": "90990657",
                 "resolution": "HD1200",
                 "fps": 30,
                 "use_depth": false
