@@ -5,7 +5,8 @@
  * A fake camera's thread blocks the way a ZED grab() blocks on a failed camera, so its
  * stop(), which joins that thread, blocks too. The episode must still close within
  * push_producer_stop_timeout with a finalized MCAP file, records the stuck camera emits
- * afterwards must be dropped, and the next start_episode() must be refused.
+ * afterwards must be dropped, and the next start_episode() must be refused. A stop request
+ * must end monitor_episode() without waiting for the episode's max_duration.
  */
 
 #include <atomic>
@@ -30,6 +31,7 @@
 #include "trossen_sdk/data/record.hpp"
 #include "trossen_sdk/hw/producer_base.hpp"
 #include "trossen_sdk/runtime/session_manager.hpp"
+#include "trossen_sdk/utils/app_utils.hpp"
 #include "trossen_sdk/utils/timed_call.hpp"
 
 using namespace std::chrono_literals;
@@ -38,6 +40,7 @@ using trossen::data::RecordBase;
 using trossen::hw::PolledProducer;
 using trossen::hw::PushProducer;
 using trossen::runtime::SessionManager;
+using trossen::runtime::UserAction;
 
 namespace {
 
@@ -251,6 +254,28 @@ TEST_F(StopTimeoutTest, StuckProducerIsAbandonedAndTheFileIsFinalized) {
   ASSERT_TRUE(wait_for([] { return trossen::utils::abandoned_calls_running() == 0; }, 2000ms));
   EXPECT_TRUE(stuck->late_record_emitted());
   EXPECT_FALSE(stuck->late_record_queued());
+}
+
+TEST_F(StopTimeoutTest, StopRequestEndsMonitorEpisode) {
+  SessionManager sm;
+  sm.add_push_producer(std::make_shared<FakeStream>("cam_a"));
+  ASSERT_TRUE(sm.start_episode());
+  std::thread requester([] {
+    std::this_thread::sleep_for(300ms);
+    trossen::utils::g_stop_requested = true;
+  });
+  const auto t0 = std::chrono::steady_clock::now();
+  const auto action = sm.monitor_episode();
+  const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  requester.join();
+  trossen::utils::g_stop_requested = false;
+  EXPECT_EQ(action, UserAction::kStop);
+  // The episode's max_duration is 60 s.
+  EXPECT_LT(s, 1.0);
+  // The caller's shutdown() saves the episode.
+  EXPECT_TRUE(sm.is_episode_active());
+  sm.shutdown();
+  EXPECT_FALSE(sm.is_episode_active());
 }
 
 TEST_F(StopTimeoutTest, ProducersThatStopInTimeAreNotAbandoned) {

@@ -1300,6 +1300,9 @@ UserAction SessionManager::monitor_episode(
     // Failed hardware ends the session; the caller's shutdown() saves the episode.
     if (hardware_faulted_()) return UserAction::kStop;
 
+    // So does a stop request (SIGINT), without waiting for the episode to end.
+    if (trossen::utils::g_stop_requested) return UserAction::kStop;
+
     // A camera that sends no frames ends the session the same way.
     if (report_rates) {
       const auto now = std::chrono::steady_clock::now();
