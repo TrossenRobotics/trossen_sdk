@@ -26,6 +26,10 @@ inline constexpr int TROSSEN_MCAP_DEFAULT_VIDEO_BITRATE_KBPS = 6000;
 inline constexpr int TROSSEN_MCAP_DEFAULT_VIDEO_KEYFRAME_INTERVAL = 10;
 inline constexpr char TROSSEN_MCAP_DEFAULT_VIDEO_ENCODER[] = "auto";
 
+// Color video codec: "h264" or "h265"
+inline constexpr char TROSSEN_MCAP_VIDEO_CODEC_H264[] = "h264";
+inline constexpr char TROSSEN_MCAP_VIDEO_CODEC_H265[] = "h265";
+
 // Nominal frame rate for the encoder's stream time base only
 inline constexpr int TROSSEN_MCAP_VIDEO_NOMINAL_FPS = 30;
 
@@ -51,8 +55,11 @@ struct TrossenMCAPBackendConfig : public BaseConfig {
   int video_bitrate_kbps{TROSSEN_MCAP_DEFAULT_VIDEO_BITRATE_KBPS};
   int video_keyframe_interval{TROSSEN_MCAP_DEFAULT_VIDEO_KEYFRAME_INTERVAL};
 
-  /// Encoder preference: "auto", "nvenc", "vaapi", "x264"/"x265", or a literal name.
+  /// Encoder preference: "auto", "jetson", "nvenc", "vaapi", "x264"/"x265", or a literal name.
   std::string video_encoder{TROSSEN_MCAP_DEFAULT_VIDEO_ENCODER};
+
+  /// Color codec: "h264" (default) or "h265". Depth is always lossless H.265.
+  std::string video_codec{TROSSEN_MCAP_VIDEO_CODEC_H264};
 
   /// Frames each camera stream may hold waiting to be encoded. When encoding falls behind, newer
   /// frames are dropped and counted rather than held in memory; a 1920x1200 BGR frame is 6.9 MB.
@@ -66,6 +73,15 @@ struct TrossenMCAPBackendConfig : public BaseConfig {
     return image_encoding == TROSSEN_MCAP_IMAGE_ENCODING_RAW ||
            image_encoding == TROSSEN_MCAP_IMAGE_ENCODING_VIDEO;
   }
+
+  /// True when `video_codec` names a codec the backend can encode color with.
+  bool video_codec_is_valid() const {
+    return video_codec == TROSSEN_MCAP_VIDEO_CODEC_H264 ||
+           video_codec == TROSSEN_MCAP_VIDEO_CODEC_H265;
+  }
+
+  /// True when color video should be H.265 rather than H.264.
+  bool color_is_h265() const { return video_codec == TROSSEN_MCAP_VIDEO_CODEC_H265; }
 
   std::string type() const override { return "trossen_mcap_backend"; }
 
@@ -88,6 +104,7 @@ struct TrossenMCAPBackendConfig : public BaseConfig {
     if (j.contains("video_keyframe_interval"))
       j.at("video_keyframe_interval").get_to(c.video_keyframe_interval);
     if (j.contains("video_encoder")) j.at("video_encoder").get_to(c.video_encoder);
+    if (j.contains("video_codec")) j.at("video_codec").get_to(c.video_codec);
     if (j.contains("video_queue_frames")) j.at("video_queue_frames").get_to(c.video_queue_frames);
 
     return c;
