@@ -72,6 +72,14 @@ nlohmann::ordered_json ZedPushProducer::ZedPushProducerMetadata::get_info() cons
     {"has_audio", has_audio}};
   features["observation.images." + id] = color_feature;
 
+  // Right eye (when captured): same shape and codec as the left
+  if (has_right) {
+    nlohmann::ordered_json right_feature = color_feature;
+    const std::string right_id = ZedPushProducer::right_stream_id(id);
+    right_feature["id"] = right_id;
+    features["observation.images." + right_id] = right_feature;
+  }
+
   // Depth stream feature (when present)
   if (has_depth) {
     nlohmann::ordered_json depth_feature;
@@ -110,6 +118,10 @@ nlohmann::ordered_json ZedPushProducer::ZedPushProducerMetadata::get_stream_info
     {"pix_fmt", pix_fmt},
     {"is_depth_map", false},
     {"has_audio", has_audio}};
+
+  if (has_right) {
+    info["cameras"][ZedPushProducer::right_stream_id(id)] = info["cameras"][id];
+  }
 
   if (has_depth) {
     std::string depth_id = id + "_depth";
@@ -175,6 +187,7 @@ ZedPushProducer::ZedPushProducer(
   }
   cfg_.fps = config.value("fps", 30);
   cfg_.remove_saturated_areas = config.value("remove_saturated_areas", false);
+  cfg_.capture_right = cam->get_capture_right();
 
   // Populate metadata
   metadata_.type = "zed_camera";
@@ -192,9 +205,11 @@ ZedPushProducer::ZedPushProducer(
   metadata_.channels = 3;
   metadata_.has_audio = false;
   metadata_.has_depth = use_depth_;
+  metadata_.has_right = cfg_.capture_right;
 
   std::cout << "[ZedPushProducer] Constructed for stream '"
             << cfg_.stream_id << "' (depth=" << (use_depth_ ? "on" : "off")
+            << ", right=" << (cfg_.capture_right ? "on" : "off")
             << ", remove_saturated=" << (cfg_.remove_saturated_areas ? "on" : "off")
             << ")" << std::endl;
 }
@@ -237,7 +252,9 @@ void ZedPushProducer::stop() {
 
   std::cout << "[ZedPushProducer] Stopped push thread for stream '"
             << cfg_.stream_id << "'. produced=" << stats_.produced
-            << " dropped=" << stats_.dropped << std::endl;
+            << " dropped=" << stats_.dropped;
+  if (cfg_.capture_right) std::cout << " unpaired=" << unpaired_;
+  std::cout << std::endl;
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -293,32 +310,24 @@ void ZedPushProducer::push_loop(
     }
 
     // ── Color retrieval ──
-    // VIEW::LEFT_BGR is SDK 5.x: returns U8_C3 (BGR) directly on CPU,
-    // avoiding the extra BGRA→BGR conversion that VIEW::LEFT would require.
-    sl::ERROR_CODE img_err = camera_->retrieveImage(
-      sl_color_, sl::VIEW::LEFT_BGR, sl::MEM::CPU);
-    if (img_err != sl::ERROR_CODE::SUCCESS) {
+    cv::Mat color_out = retrieve_color(sl::VIEW::LEFT_BGR, sl_color_);
+    if (color_out.empty()) {
       ++stats_.dropped;
       continue;
     }
+    const int w = color_out.cols;
+    const int h = color_out.rows;
 
-    const int w = static_cast<int>(sl_color_.getWidth());
-    const int h = static_cast<int>(sl_color_.getHeight());
-
-    // Wrap sl::Mat data in a cv::Mat (no copy), then clone to decouple from
-    // the SDK's internal buffer which is recycled on the next grab().
-    cv::Mat color_wrap(h, w, CV_8UC3,
-                       sl_color_.getPtr<sl::uchar3>(sl::MEM::CPU),
-                       sl_color_.getStepBytes(sl::MEM::CPU));
-
-    cv::Mat color_out;
-    if (cfg_.color_encoding == "bgr8") {
-      color_out = color_wrap.clone();
-    } else if (cfg_.color_encoding == "rgb8") {
-      cv::cvtColor(color_wrap, color_out, cv::COLOR_BGR2RGB);
-    } else {
-      throw std::runtime_error(
-        "[ZedPushProducer] Unsupported color encoding: " + cfg_.color_encoding);
+    // Right eye, from the same grab: same exposure, same timestamp. If it cannot be
+    // retrieved the whole grab is dropped, so left and right stay paired one to one.
+    cv::Mat right_out;
+    if (cfg_.capture_right) {
+      right_out = retrieve_color(sl::VIEW::RIGHT_BGR, sl_right_);
+      if (right_out.empty()) {
+        ++unpaired_;
+        ++stats_.dropped;
+        continue;
+      }
     }
 
     auto rec = std::make_shared<data::ImageRecord>();
@@ -388,8 +397,22 @@ void ZedPushProducer::push_loop(
     rec->seq = seq_++;
     rec->id = cfg_.stream_id;
 
+    std::shared_ptr<data::ImageRecord> right_rec;
+    if (cfg_.capture_right) {
+      right_rec = std::make_shared<data::ImageRecord>();
+      right_rec->image = std::move(right_out);
+      right_rec->width = static_cast<uint32_t>(right_rec->image.cols);
+      right_rec->height = static_cast<uint32_t>(right_rec->image.rows);
+      right_rec->channels = 3;
+      right_rec->encoding = cfg_.color_encoding;
+      right_rec->ts = ts;
+      right_rec->seq = rec->seq;
+      right_rec->id = right_stream_id(cfg_.stream_id);
+    }
+
     try {
       emit(rec);
+      if (right_rec) emit(right_rec);
       ++stats_.produced;
     } catch (const std::exception& e) {
       ++stats_.dropped;
@@ -429,6 +452,26 @@ void ZedPushProducer::push_loop(
       next_health_report_frame_ += interval;
     }
   }
+}
+
+cv::Mat ZedPushProducer::retrieve_color(sl::VIEW view, sl::Mat& buf) {
+  // VIEW::{LEFT,RIGHT}_BGR is SDK 5.x: returns U8_C3 (BGR) directly on CPU,
+  // avoiding the extra BGRA→BGR conversion that VIEW::LEFT would require.
+  if (camera_->retrieveImage(buf, view, sl::MEM::CPU) != sl::ERROR_CODE::SUCCESS) {
+    return {};
+  }
+  // Wrap sl::Mat data in a cv::Mat (no copy), then copy out to decouple from
+  // the SDK's internal buffer which is recycled on the next grab().
+  cv::Mat wrap(static_cast<int>(buf.getHeight()), static_cast<int>(buf.getWidth()),
+               CV_8UC3, buf.getPtr<sl::uchar3>(sl::MEM::CPU),
+               buf.getStepBytes(sl::MEM::CPU));
+  cv::Mat out;
+  if (cfg_.color_encoding == "rgb8") {
+    cv::cvtColor(wrap, out, cv::COLOR_BGR2RGB);
+  } else {
+    out = wrap.clone();
+  }
+  return out;
 }
 
 // Register in PushProducerRegistry as "zed_camera"

@@ -90,6 +90,7 @@ void ZedCameraComponent::configure(const nlohmann::json& config) {
   std::string resolution_str = config.value("resolution", "HD720");
   int requested_fps = config.value("fps", 0);
   use_depth_ = config.value("use_depth", false);
+  capture_right_ = config.value("capture_right", false);
   depth_mode_str_ = config.value("depth_mode", std::string("NONE"));
 
   // Build InitParameters
@@ -136,7 +137,8 @@ void ZedCameraComponent::configure(const nlohmann::json& config) {
 
   std::cout << "[ZedCameraComponent] " << get_identifier() << " opened: "
             << width_ << "x" << height_ << " @ " << fps_ << " FPS"
-            << " (depth=" << (use_depth_ ? depth_mode_str_ : "off") << ")\n";
+            << " (depth=" << (use_depth_ ? depth_mode_str_ : "off")
+            << ", right=" << (capture_right_ ? "on" : "off") << ")\n";
 }
 
 nlohmann::json ZedCameraComponent::get_info() const {
@@ -147,6 +149,7 @@ nlohmann::json ZedCameraComponent::get_info() const {
     {"height", height_},
     {"fps", fps_},
     {"use_depth", use_depth_},
+    {"capture_right", capture_right_},
     {"depth_mode", depth_mode_str_},
     {"is_opened", is_opened()}
   };
