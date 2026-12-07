@@ -13,6 +13,7 @@
 
 #include "libtrossen_arm/trossen_arm.hpp"
 
+#include "trossen_sdk/data/min_delay_clock_map.hpp"
 #include "trossen_sdk/data/record.hpp"
 #include "trossen_sdk/data/timestamp.hpp"
 #include "trossen_sdk/hw/hardware_component.hpp"
@@ -34,7 +35,7 @@ public:
 
     /// @brief Record the controller's sample time: `ts.device_raw` in microseconds since
     ///        configuration (Uptime), and `ts.device` on the host realtime clock
-    ///        (HostMapped) when libtrossen_arm has the clock sync.
+    ///        (HostMapped), mapped by the smallest delay over the last 2 s of reads.
     bool use_device_time{true};
   };
 
@@ -127,6 +128,10 @@ private:
 
   /// @brief Reusable robot output to avoid reallocation each poll
   trossen_arm::RobotOutput robot_output_;
+
+  /// @brief Maps the controller's sample time onto the host realtime clock, over the reads
+  ///        of the last 2 s
+  data::MinDelayClockMap device_clock_map_{static_cast<int64_t>(2 * data::S_TO_NS)};
 
   /// @brief Producer metadata
   TrossenArmProducerMetadata metadata_;

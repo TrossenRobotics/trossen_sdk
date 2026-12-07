@@ -11,6 +11,9 @@ FetchContent_MakeAvailable(googletest)
 add_executable(test_timestamp test_timestamp.cpp)
 target_link_libraries(test_timestamp PRIVATE trossen_sdk GTest::gtest_main)
 
+add_executable(test_min_delay_clock_map test_min_delay_clock_map.cpp)
+target_link_libraries(test_min_delay_clock_map PRIVATE trossen_sdk GTest::gtest_main)
+
 add_executable(test_record test_record.cpp)
 target_link_libraries(test_record PRIVATE trossen_sdk GTest::gtest_main)
 
@@ -173,6 +176,7 @@ add_executable(test_lcus_vacuum test_lcus_vacuum.cpp)
 target_link_libraries(test_lcus_vacuum PRIVATE trossen_sdk GTest::gtest_main util)
 
 gtest_discover_tests(test_timestamp)
+gtest_discover_tests(test_min_delay_clock_map)
 gtest_discover_tests(test_record)
 gtest_discover_tests(test_null_backend)
 gtest_discover_tests(test_backend_registry)

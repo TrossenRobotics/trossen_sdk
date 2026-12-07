@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <array>
-#include <iostream>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -19,28 +18,6 @@
 namespace trossen::hw::arm {
 
 namespace {
-
-/// @brief Whether a robot output header carries the controller time mapped onto the host
-///        realtime clock
-template <typename Header>
-constexpr bool kHasHostTimestamp = requires(Header header) { header.host_timestamp; };
-
-/// @brief Whether the installed libtrossen_arm maps controller time onto the host clock
-constexpr bool kDriverMapsDeviceTime = kHasHostTimestamp<trossen_arm::RobotOutput::Header>;
-
-/// @brief The controller time of a robot output on the host realtime clock
-///
-/// @param header Robot output header
-/// @return Nanoseconds since the Unix epoch, or 0 if the driver has no estimate yet or
-///         does not map controller time
-template <typename Header>
-int64_t host_mapped_ns(const Header& header) {
-  if constexpr (kHasHostTimestamp<Header>) {
-    return header.host_timestamp;
-  } else {
-    return 0;
-  }
-}
 
 /// @brief Convert doubles to the record's floats
 std::vector<float> to_floats(const std::vector<double>& values) {
@@ -119,12 +96,6 @@ TrossenArmProducer::TrossenArmProducer(
   // Parse JSON config into Config struct
   cfg_.stream_id = config.value("stream_id", "joint_states");
   cfg_.use_device_time = config.value("use_device_time", false);
-  if (cfg_.use_device_time && !kDriverMapsDeviceTime) {
-    std::cerr << "[TrossenArmProducer] '" << cfg_.stream_id << "': this libtrossen_arm has no "
-              << "clock sync (RobotOutput::Header::host_timestamp), so only the controller's "
-              << "own counter is recorded, in device_raw; install the clock sync build to "
-              << "also record it on the host realtime clock" << std::endl;
-  }
 
   // Preallocate buffers based on number of joints
   pos_d_.resize(driver_->get_num_joints());
@@ -169,16 +140,18 @@ void TrossenArmProducer::poll(const std::function<void(std::shared_ptr<data::Rec
   uint64_t mono_now = data::now_mono().to_ns();
   ts.monotonic = data::now_mono();
   ts.realtime = data::now_real();
-  // The driver maps the controller's sample time onto the host realtime clock from the
-  // round trips of its own exchanges, and reports 0 until it has an estimate.
-  const int64_t mapped_ns = host_mapped_ns(robot_output_.header);
-  if (cfg_.use_device_time && mapped_ns > 0) {
+  // The controller's sample time goes onto the host realtime clock through the smallest
+  // delay between controller time and the read, over the reads of the last 2 s. That
+  // follows chrony's rate changes to the host clock, which the clock sync in
+  // libtrossen_arm does not, and never places a sample after the read that delivered it.
+  if (cfg_.use_device_time && device_ts != 0) {
+    const uint64_t device_ns = device_ts * data::US_TO_NS;
+    ts.device_raw = data::Timespec::from_ns(device_ns);
+    ts.device_raw_clock = data::DeviceClock::Uptime;
+    const int64_t mapped_ns = device_clock_map_.map(
+      static_cast<int64_t>(device_ns), static_cast<int64_t>(ts.realtime.to_ns()));
     ts.device = data::Timespec::from_ns(static_cast<uint64_t>(mapped_ns));
     ts.device_clock = data::DeviceClock::HostMapped;
-  }
-  if (cfg_.use_device_time && device_ts != 0) {
-    ts.device_raw = data::Timespec::from_ns(device_ts * data::US_TO_NS);
-    ts.device_raw_clock = data::DeviceClock::Uptime;
   }
 
   // Create and populate JointStateRecord
