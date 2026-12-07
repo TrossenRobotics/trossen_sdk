@@ -63,7 +63,7 @@ from status_display import (COLORS, MAX_PROBLEMS, TEXT, Session, describe, newes
 HERE = Path(__file__).resolve().parent
 POLL_MS = 250
 USB_POLL_S = 2.0
-GB_PER_HOUR = 33  # four 18 Mbps camera streams
+GB_PER_HOUR = 49  # six 18 Mbps camera streams: both eyes of the head and wrist cameras
 BG = "#2b2b2b"
 PANEL = "#3a3a3a"
 DISABLED = "#777777"
@@ -224,8 +224,8 @@ def restart_camera_service(serials: list[str]) -> list[str]:
 DRY_ROBOT = {
     "hardware": {
         "cameras": [{"id": "camera_main", "serial_number": "57315038", "fps": 30, "capture_right": True},
-                    {"id": "camera_left", "serial_number": "90990657", "fps": 30},
-                    {"id": "camera_right", "serial_number": "92122275", "fps": 30}],
+                    {"id": "camera_left", "serial_number": "90990657", "fps": 30, "capture_right": True},
+                    {"id": "camera_right", "serial_number": "92122275", "fps": 30, "capture_right": True}],
         "arms": {"follower_left": {"ip_address": "192.168.1.5"}, "follower_right": {"ip_address": "192.168.1.4"},
                  "glide_left": {"ip_address": "192.168.1.3"}, "glide_right": {"ip_address": "192.168.1.2"}},
     },
@@ -248,7 +248,8 @@ DRY_ROBOT = {
     ],
 }
 # Records per second DryRun reports for each stream.
-DRY_RATES = {"camera_left": 30.0, "camera_main": 30.0, "camera_main_right": 30.0, "camera_right": 30.0,
+DRY_RATES = {"camera_left": 30.0, "camera_left_right": 30.0, "camera_main": 30.0, "camera_main_right": 30.0,
+             "camera_right": 30.0, "camera_right_right": 30.0,
              "follower_left": 125.0, "follower_left_command": 125.0, "follower_right": 125.0,
              "follower_right_command": 125.0, "glide_left": 250.0, "glide_right": 250.0, "host_health": 1.0,
              "session": 0.0, "trossen_base": 30.3, "trossen_base_command": 62.5, "trossen_base_imu": 237.0}

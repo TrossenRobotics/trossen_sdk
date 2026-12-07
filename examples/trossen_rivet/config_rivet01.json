@@ -189,7 +189,8 @@
                 "serial_number": "90990657",
                 "resolution": "HD1200",
                 "fps": 30,
-                "use_depth": false
+                "use_depth": false,
+                "capture_right": true
             },
             {
                 "id": "camera_right",
@@ -197,7 +198,8 @@
                 "serial_number": "92122275",
                 "resolution": "HD1200",
                 "fps": 30,
-                "use_depth": false
+                "use_depth": false,
+                "capture_right": true
             }
         ]
     },

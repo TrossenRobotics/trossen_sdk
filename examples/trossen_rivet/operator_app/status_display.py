@@ -103,7 +103,8 @@ CAMERA_NAMES = {"camera_main": "head", "camera_left": "left wrist", "camera_righ
 ARM_NAMES = {"follower_left": "left arm", "follower_right": "right arm",
              "glide_left": "left Glide", "glide_right": "right Glide"}
 STREAM_NAMES = {"camera_main": "head camera", "camera_main_right": "head camera, right eye",
-                "camera_left": "left wrist camera", "camera_right": "right wrist camera",
+                "camera_left": "left wrist camera", "camera_left_right": "left wrist camera, right eye",
+                "camera_right": "right wrist camera", "camera_right_right": "right wrist camera, right eye",
                 **ARM_NAMES, "follower_left_command": "left arm commands",
                 "follower_right_command": "right arm commands", "trossen_base": "base",
                 "trossen_base_imu": "base IMU", "trossen_base_command": "base commands"}

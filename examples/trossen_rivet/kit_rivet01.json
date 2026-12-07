@@ -118,14 +118,16 @@
             "mount": "follower_left wrist",
             "shutter": "global",
             "resolution": [1920, 1200],
-            "fps": 30
+            "fps": 30,
+            "stereo": "left and right from one grab, rectified, right eye on camera_left_right"
         },
         "camera_right": {
             "model": "ZED X Nano",
             "mount": "follower_right wrist",
             "shutter": "global",
             "resolution": [1920, 1200],
-            "fps": 30
+            "fps": 30,
+            "stereo": "left and right from one grab, rectified, right eye on camera_right_right"
         }
     },
     "rates_hz": {

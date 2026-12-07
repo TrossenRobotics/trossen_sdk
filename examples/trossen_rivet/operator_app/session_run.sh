@@ -2,8 +2,8 @@
 # One data collection session with the SDK recorder (started by start_session.sh inside tmux; needs
 # PARENT, D, ROOT, NUM, EP_S, RESET_S, TASK, RECORDER, ROBOT_CONFIG; PRACTICE=1 deletes the recording
 # afterwards).
-# trossen_rivet writes one MCAP per episode into ROOT: head ZED X Mini stereo plus both wrist ZED X
-# Nanos, 1920x1200 at 30 fps, hardware H.265, arms, Glides, base, IMU, commands and logs.
+# trossen_rivet writes one MCAP per episode into ROOT: both eyes of the head ZED X Mini and of both
+# wrist ZED X Nanos, 1920x1200 at 30 fps, hardware H.265, arms, Glides, base, IMU, commands and logs.
 set -uo pipefail
 : "${PARENT:?}" "${D:?}" "${ROOT:?}" "${NUM:?}" "${EP_S:?}" "${RESET_S:?}" "${TASK:?}" "${RECORDER:?}" "${ROBOT_CONFIG:?}"
 LOG="$PARENT/logs/$D"
