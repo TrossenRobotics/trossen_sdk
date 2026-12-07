@@ -42,6 +42,14 @@ inline constexpr char kKitMetadataName[] = "trossen_sdk_kit";
 /// @brief Name of the MCAP metadata record that summarizes an episode's warnings and errors
 inline constexpr char kLogSummaryMetadataName[] = "trossen_sdk_log_summary";
 
+/// @brief Name of the MCAP metadata record written into an episode that failed. Key "result"
+/// is "failed" and key "reason" says why; the other keys depend on the reason.
+inline constexpr char kEpisodeResultMetadataName[] = "trossen_sdk_episode_result";
+
+/// @brief Appended to a failed episode's file name (<id>.mcap.failed), so that readers
+/// looking for *.mcap episode files do not find it
+inline constexpr char kFailedEpisodeSuffix[] = ".failed";
+
 /// @brief Substring marking a stream id as a teleoperation leader arm.
 inline constexpr char kLeaderStreamToken[] = "leader";
 

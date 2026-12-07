@@ -10,6 +10,7 @@
 #ifndef TROSSEN_SDK__IO__BACKEND_HPP
 #define TROSSEN_SDK__IO__BACKEND_HPP
 
+#include <map>
 #include <memory>
 #include <span>
 #include <string>
@@ -113,6 +114,23 @@ public:
    * (e.g., by Sink::stop()).
    */
   virtual void discard_episode() = 0;
+
+  /**
+   * @brief Mark the current episode as failed, before the backend is closed
+   *
+   * The next close() writes @p result into the episode's output and, once the output is
+   * complete, moves it out of the dataset: it stays on disk, but scan_existing_episodes() and
+   * readers of the dataset's episodes no longer find it. current_output_path() then reports
+   * the moved path, or the unchanged one if the move failed.
+   *
+   * @param result Key/value pairs saying why the episode failed
+   * @return true if this backend sets failed episodes apart; false if close() saves the
+   *         episode like any other, which is what the default implementation does
+   */
+  virtual bool fail_episode(const std::map<std::string, std::string>& result) {
+    (void)result;
+    return false;
+  }
 
   /**
    * @brief Count existing episodes in the output directory

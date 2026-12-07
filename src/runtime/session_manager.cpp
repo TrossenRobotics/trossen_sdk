@@ -8,13 +8,16 @@
 #include <future>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "trossen_sdk/data/timestamp.hpp"
 #include "trossen_sdk/hw/hardware_component.hpp"
 #include "trossen_sdk/hw/teleop/teleop_controller.hpp"
 #include "trossen_sdk/io/backend_registry.hpp"
@@ -479,8 +482,8 @@ bool SessionManager::start_episode() {
   // Capture shared_ptr to ensure Sink lifetime outlives any in-flight emit callbacks
   std::shared_ptr<io::Sink> sink_shared = current_sink_;
   // Counts left from the previous episode's last report window would inflate this
-  // episode's first rates.
-  stream_rates_->take();
+  // episode's first rates, and its frame times would date this episode's camera stalls.
+  stream_rates_->reset();
   for (auto& ppe : push_producer_entries_) {
     ppe.emitting = std::make_shared<std::atomic<bool>>(true);
     bool started = ppe.producer->start(
@@ -636,8 +639,14 @@ void SessionManager::teardown_episode(bool discard) {
     return;  // no-op if not active
   }
 
+  // A discard deletes the episode whether or not it failed.
+  std::optional<EpisodeFailure> failure = std::exchange(episode_failure_, std::nullopt);
+  if (discard) failure.reset();
+
   if (discard) {
     std::cout << "Discarding episode " << next_episode_index_ << "..." << std::endl;
+  } else if (failure) {
+    std::cout << "Stopping failed episode " << next_episode_index_ << "..." << std::endl;
   } else {
     std::cout << "Stopping episode " << next_episode_index_ << "..." << std::endl;
   }
@@ -649,6 +658,12 @@ void SessionManager::teardown_episode(bool discard) {
   if (scheduler_) {
     scheduler_->stop();
     scheduler_.reset();
+  }
+
+  // Sink::stop() closes the backend, so the backend learns of a failure before it.
+  bool backend_sets_failures_apart = false;
+  if (failure && current_backend_) {
+    backend_sets_failures_apart = current_backend_->fail_episode(failure->result);
   }
 
   // Stop sink - drain queue and write all pending records
@@ -663,12 +678,14 @@ void SessionManager::teardown_episode(bool discard) {
   }
 
   // Backend: finalize or discard
+  std::string failed_episode_path;
   if (current_backend_) {
     if (discard) {
       current_backend_->discard_episode();
     } else {
       current_backend_->flush();
       current_backend_->close();
+      if (failure) failed_episode_path = current_backend_->current_output_path();
     }
     current_backend_.reset();
   }
@@ -700,6 +717,47 @@ void SessionManager::teardown_episode(bool discard) {
     // in the same between-episode state as a clean stop. No user episode-ended
     // callbacks fire here -- a discarded episode produced no data to report.
     lock.unlock();
+    for (auto& ctrl : lifecycle_controllers) ctrl->reset_teleop();
+    for (auto& comp : lifecycle_components) comp->on_episode_ended();
+  } else if (failure) {
+    ++total_episodes_failed_;
+    // The backend reports the path it moved the file to; an unchanged path means the move
+    // failed and the file is still among the dataset's episodes.
+    const bool set_apart = backend_sets_failures_apart && !failed_episode_path.empty() &&
+                           failed_episode_path != current_episode_path_;
+    current_episode_path_ = failed_episode_path;
+
+    // The index stays: the failed file is not counted by scan_existing_episodes(), so the
+    // next episode takes the same index.
+    const uint32_t failed_episode_index = next_episode_index_;
+
+    // Signal stats emitted so monitor_episode() can exit, and wake auto-stop waiters
+    // without reporting an auto-stop.
+    stats_emitted_.store(true);
+    auto_stop_cv_.notify_all();
+
+    std::ostringstream line;
+    line << "\n[session] episode " << failed_episode_index << " FAILED: " << failure->what << ".";
+    if (set_apart) {
+      line << " Kept as " << failed_episode_path << ", not part of the dataset.";
+    } else if (backend_sets_failures_apart && !failed_episode_path.empty()) {
+      line << " It could not be moved out of the dataset and is still saved as "
+           << failed_episode_path << "; move it out by hand.";
+    } else if (!failed_episode_path.empty()) {
+      line << " The " << cfg_->backend_type << " backend keeps failed episodes in the dataset;"
+           << " it is saved as " << failed_episode_path << ".";
+    }
+    std::cerr << line.str() << std::endl;
+
+    // Observers saw this episode start, so they see it end. User episode-ended callbacks do
+    // not fire: they report episodes of the dataset, and this one is not.
+    auto observers_snapshot = observers_;
+    lock.unlock();
+    for (const auto& obs : observers_snapshot) {
+      if (obs && obs->is_running()) {
+        obs->on_episode_ended(failed_episode_index);
+      }
+    }
     for (auto& ctrl : lifecycle_controllers) ctrl->reset_teleop();
     for (auto& comp : lifecycle_components) comp->on_episode_ended();
   } else {
@@ -932,6 +990,7 @@ SessionManager::Stats SessionManager::stats_unlocked() const {
   }
 
   s.total_episodes_completed = total_episodes_completed_;
+  s.total_episodes_failed = total_episodes_failed_;
   return s;
 }
 
@@ -1100,17 +1159,51 @@ std::string SessionManager::report_stream_rates_(
     }
     std::cout << line.str() << std::endl;
   }
-  std::string stalled;
   const std::chrono::duration<double> stall_timeout{cfg_->camera_stall_timeout};
-  for (auto& [id, last] : camera_last_frame_) {
-    const auto it = counts.find(id);
-    if (it != counts.end() && it->second > 0) {
-      last = now;
-    } else if (stalled.empty() && stall_timeout.count() > 0.0 && now - last >= stall_timeout) {
-      stalled = id;
+  if (stall_timeout.count() <= 0.0) return "";
+  for (const auto& id : camera_ids_) {
+    const auto last = stream_rates_->last_record(id).value_or(episode_start_time_);
+    if (now - last >= stall_timeout) return id;
+  }
+  return "";
+}
+
+void SessionManager::fail_episode_for_camera_stall_(const std::string& camera_id) {
+  const auto now = std::chrono::steady_clock::now();
+  const uint64_t now_real_ns = data::now_real().to_ns();
+  const auto last = stream_rates_->last_record(camera_id);
+  const std::chrono::duration<double> silent = now - last.value_or(episode_start_time_);
+
+  std::ostringstream what;
+  what << "camera '" << camera_id << "' sent no frames for " << std::fixed
+       << std::setprecision(1) << silent.count() << " s";
+
+  std::ostringstream timeout;
+  timeout << cfg_->camera_stall_timeout;
+  std::map<std::string, std::string> result{
+    {"result", "failed"},
+    {"reason", "camera_stall"},
+    {"camera_id", camera_id},
+    {"camera_stall_timeout", timeout.str()},
+  };
+  if (last) {
+    const auto since_last_ns =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(now - *last).count();
+    result["last_frame_time"] = std::to_string(now_real_ns - static_cast<uint64_t>(since_last_ns));
+  }
+
+  // The episode may have just ended on another thread (max_duration); then there is nothing
+  // left to fail, and the session still stops.
+  bool failed = false;
+  {
+    std::lock_guard<std::mutex> lock(episode_mutex_);
+    if (episode_active_) {
+      episode_failure_ = EpisodeFailure{std::move(result), what.str()};
+      failed = true;
     }
   }
-  return stalled;
+  std::cerr << "\n[session] " << what.str() << "; stopping the session"
+            << (failed ? " and failing the episode in progress." : ".") << std::endl;
 }
 
 bool SessionManager::hardware_faulted_() {
@@ -1283,11 +1376,8 @@ UserAction SessionManager::monitor_episode(
     cfg_->stream_rates_interval > 0.0 || cfg_->camera_stall_timeout > 0.0;
   const std::chrono::duration<double> report_interval{
     cfg_->stream_rates_interval > 0.0 ? cfg_->stream_rates_interval : 1.0};
-  camera_last_frame_.clear();
-  for (const auto& id : camera_stream_ids_()) {
-    stream_rates_->add(id);
-    camera_last_frame_[id] = episode_start_time_;
-  }
+  camera_ids_ = camera_stream_ids_();
+  for (const auto& id : camera_ids_) stream_rates_->add(id);
   auto last_report = episode_start_time_;
 
   while (!are_final_stats_emitted()) {
@@ -1303,17 +1393,15 @@ UserAction SessionManager::monitor_episode(
     // So does a stop request (SIGINT), without waiting for the episode to end.
     if (trossen::utils::g_stop_requested) return UserAction::kStop;
 
-    // A camera that sends no frames ends the session the same way.
+    // A camera that sends no frames ends the session too, and fails the episode, whose
+    // recording lacks that camera's images from the stall on.
     if (report_rates) {
       const auto now = std::chrono::steady_clock::now();
       if (now - last_report >= report_interval) {
         const std::string stalled = report_stream_rates_(now, now - last_report);
         last_report = now;
         if (!stalled.empty()) {
-          std::cerr << "\n[session] camera '" << stalled << "' sent no frames for "
-                    << cfg_->camera_stall_timeout
-                    << " s; stopping the session and saving the episode in progress."
-                    << std::endl;
+          fail_episode_for_camera_stall_(stalled);
           return UserAction::kStop;
         }
       }

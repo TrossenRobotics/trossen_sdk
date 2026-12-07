@@ -174,6 +174,13 @@ public:
    * - Updates episode index for next start
    * - Fires episode-ended callbacks
    *
+   * If monitor_episode() found that a camera stopped during the episode, the episode is
+   * failed instead: the backend records why in the episode and moves its file out of the
+   * dataset (Backend::fail_episode()), a "[session] episode <n> FAILED: ..." line is
+   * printed, and the episode is counted in total_episodes_failed rather than
+   * total_episodes_completed. The episode index does not advance and no episode-ended
+   * callbacks fire, because the episode is not part of the dataset.
+   *
    * @note Safe to call if no episode running (no-op).
    */
   void stop_episode();
@@ -259,7 +266,8 @@ public:
 
     /// @brief Output file path of the active episode, or of the most recently finished
     /// one between episodes (for post-episode reporting). Empty before the first episode
-    /// and after a discard (the discarded file is deleted, so no path is reported).
+    /// and after a discard (the discarded file is deleted, so no path is reported). After a
+    /// failed episode, the path the backend moved its file to.
     std::string current_episode_path;
 
     /// @brief Is an episode currently recording?
@@ -276,6 +284,9 @@ public:
 
     /// @brief Episodes finished this session
     uint64_t total_episodes_completed;
+
+    /// @brief Episodes that failed this session; not counted in total_episodes_completed
+    uint64_t total_episodes_failed{0};
 
     /// @brief Duration of episode recording
     std::optional<double> recording_duration_s;
@@ -433,7 +444,9 @@ public:
   * @return UserAction::kContinue if completed normally,
   *         UserAction::kReRecord if re-record requested,
   *         or UserAction::kStop if interrupted by Ctrl+C, a recorded component faulted, or a
-  *         camera stream sent no frames for camera_stall_timeout
+  *         camera stream sent no frames for camera_stall_timeout. After a camera stall the
+  *         episode is left running and marked failed, so the stop_episode() or shutdown()
+  *         that ends it fails it instead of saving it.
   */
   UserAction monitor_episode(
     std::chrono::duration<double> update_interval = std::chrono::milliseconds(500),
@@ -519,6 +532,21 @@ private:
 
   /// @brief Total episodes completed this session
   uint64_t total_episodes_completed_{0};
+
+  /// @brief Total episodes failed this session
+  uint64_t total_episodes_failed_{0};
+
+  /// @brief Why the episode in progress failed
+  struct EpisodeFailure {
+    /// @brief Fields of the result record the backend writes into the episode
+    std::map<std::string, std::string> result;
+    /// @brief What went wrong, for the "FAILED" line
+    std::string what;
+  };
+
+  /// @brief Set by monitor_episode() when the episode in progress fails; teardown_episode()
+  /// then fails the episode instead of saving it. Guarded by episode_mutex_.
+  std::optional<EpisodeFailure> episode_failure_;
 
   /// @brief Sink's processed_count() at the start of current episode (for delta tracking)
   uint64_t episode_start_record_count_{0};
@@ -657,7 +685,8 @@ private:
   /**
    * @brief Shared teardown logic for stop_episode() and discard_current_episode()
    *
-   * @param discard If true, discard episode files; if false, finalize normally
+   * @param discard If true, discard episode files; if false, finalize normally, or as a
+   *        failed episode when episode_failure_ is set
    * @note Caller must NOT hold episode_mutex_ (this method acquires it)
    */
   void teardown_episode(bool discard);
@@ -702,8 +731,8 @@ private:
   /// Shared with the emit callbacks, which can run until the producers have stopped.
   std::shared_ptr<StreamRates> stream_rates_{std::make_shared<StreamRates>()};
 
-  /// @brief When each camera stream last delivered a frame in the current episode.
-  std::map<std::string, std::chrono::steady_clock::time_point> camera_last_frame_;
+  /// @brief Camera stream ids checked for stalls in the current episode.
+  std::vector<std::string> camera_ids_;
 
   /// @brief Ids of the camera image streams the producers declare in get_stream_info(),
   /// depth maps excluded (their pixels travel in the color stream's records).
@@ -711,14 +740,27 @@ private:
 
   /**
    * @brief Take the per-stream counts, print them as a "[rates]" line when enabled, and
-   * update camera_last_frame_.
+   * look for a camera stream that has stopped.
    *
    * @param now Time of this report
    * @param window Time since the previous report
-   * @return Id of a camera stream with no frame for camera_stall_timeout, or "" if none
+   * @return Id of a camera stream with no frame for camera_stall_timeout, counted from its
+   *         last frame or, if it sent none, from the episode start; "" if none
    */
   std::string report_stream_rates_(std::chrono::steady_clock::time_point now,
                                    std::chrono::duration<double> window);
+
+  /**
+   * @brief Mark the episode in progress as failed because a camera stream stopped, and
+   * print that the session is stopping.
+   *
+   * The result record names the camera, the stall timeout, and the wall clock time of the
+   * camera's last frame in this episode (nanoseconds since the Unix epoch, the clock of the
+   * recording's recording_start_time), left out if the camera sent no frame.
+   *
+   * @param camera_id Id of the camera stream that stopped
+   */
+  void fail_episode_for_camera_stall_(const std::string& camera_id);
   // ── Session-control internals ──────────────────────────────────────────
 
   /// @brief Recording-loop phase used to resolve state-dependent events.

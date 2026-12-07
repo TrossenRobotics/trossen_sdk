@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -165,6 +166,19 @@ public:
    * @brief Discard episode data and delete the MCAP file
    */
   void discard_episode() override;
+
+  /**
+   * @brief Mark the current episode as failed
+   *
+   * The next close() writes @p result as a trossen_sdk_episode_result metadata record,
+   * finishes the file with its summary and footer, and renames it from <id>.mcap to
+   * <id>.mcap.failed. If the rename fails, the error is printed and the file keeps its name.
+   * The episode's <id>.log keeps its name, which the log summary record refers to.
+   *
+   * @param result Key/value pairs for the record
+   * @return true
+   */
+  bool fail_episode(const std::map<std::string, std::string>& result) override;
 
   /**
    * @brief Get statistics about written records
@@ -432,6 +446,15 @@ private:
   /// @brief Write the warning and error summary as an MCAP metadata record, if any log
   ///        line arrived this episode. Caller holds writer_mutex_.
   void write_log_summary();
+
+  /// @brief Rename the closed episode file to <id>.mcap.failed and point path_ at it; on
+  ///        failure print the error and leave the file and path_ as they are. Caller holds
+  ///        writer_mutex_.
+  void set_failed_episode_apart();
+
+  /// @brief Result record given by fail_episode(), written by the next close(). Guarded by
+  ///        writer_mutex_.
+  std::optional<std::map<std::string, std::string>> episode_failure_;
 
   /**
    * @brief Register protobuf schemas once

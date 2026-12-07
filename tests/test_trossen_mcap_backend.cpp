@@ -7,13 +7,18 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <regex>
 #include <set>
 #include <string>
 #include <system_error>
 #include <thread>
+#include <vector>
+
+#include <unistd.h>
 
 #include "gtest/gtest.h"
+#include "mcap/reader.hpp"
 #include "opencv2/core.hpp"
 
 #include "trossen_sdk/configuration/global_config.hpp"
@@ -607,4 +612,119 @@ TEST_F(TrossenMCAPBackendTest, ImuRecordReachesTheFile) {
   expected.append(reinterpret_cast<const char*>(&kAccelZ), sizeof(kAccelZ));
   EXPECT_NE(contents.find(expected), std::string::npos)
     << "serialised Imu message does not carry linear_acceleration_z=" << kAccelZ;
+}
+
+namespace {
+
+// The fields of every metadata record named `name` in a finished MCAP file, read through its
+// summary, so the summary and footer must be intact.
+std::vector<std::map<std::string, std::string>> read_metadata(const std::filesystem::path& path,
+                                                              const std::string& name) {
+  std::vector<std::map<std::string, std::string>> out;
+  mcap::McapReader reader;
+  if (!reader.open(path.string()).ok()) {
+    ADD_FAILURE() << "cannot open " << path;
+    return out;
+  }
+  const auto status = reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan);
+  EXPECT_TRUE(status.ok()) << status.message;
+  EXPECT_TRUE(reader.footer().has_value());
+  const auto range = reader.metadataIndexes().equal_range(name);
+  for (auto it = range.first; it != range.second; ++it) {
+    mcap::Record record;
+    mcap::Metadata metadata;
+    if (mcap::McapReader::ReadRecord(*reader.dataSource(), it->second.offset, &record).ok() &&
+        mcap::McapReader::ParseMetadata(record, &metadata).ok()) {
+      out.emplace_back(metadata.metadata.begin(), metadata.metadata.end());
+    }
+  }
+  reader.close();
+  return out;
+}
+
+}  // namespace
+
+// A failed episode is finished with its result record, then renamed to <id>.mcap.failed, where
+// neither the episode count nor the re-record discard finds it.
+TEST_F(TrossenMCAPBackendTest, FailedEpisodeIsKeptAsMcapFailedWithItsResult) {
+  auto cfg = trossen::configuration::GlobalConfig::instance()
+               .get_as<trossen::configuration::TrossenMCAPBackendConfig>(
+                 "trossen_mcap_backend");
+  ASSERT_NE(cfg, nullptr);
+  RootDatasetRestorer restorer{cfg.get(), cfg->root, cfg->dataset_id};
+
+  cfg->root = std::filesystem::temp_directory_path().string();
+  cfg->dataset_id = "failed_episode_test";
+  const auto episode_dir = std::filesystem::path(cfg->root) / cfg->dataset_id;
+  std::filesystem::remove_all(episode_dir);
+
+  auto backend = BackendRegistry::create("trossen_mcap");
+  ASSERT_NE(backend, nullptr);
+  ASSERT_TRUE(backend->open());
+  const std::filesystem::path mcap_path = backend->current_output_path();
+  trossen::data::JointStateRecord rec;
+  rec.id = "follower_left";
+  rec.ts = trossen::data::make_timestamp_now();
+  rec.positions = {0.5f};
+  backend->write(rec);
+
+  const std::map<std::string, std::string> result{
+    {"result", "failed"}, {"reason", "camera_stall"}, {"camera_id", "camera_left"}};
+  EXPECT_TRUE(backend->fail_episode(result));
+  backend->close();
+
+  std::filesystem::path failed_path = mcap_path;
+  failed_path += ".failed";
+  EXPECT_FALSE(std::filesystem::exists(mcap_path));
+  ASSERT_TRUE(std::filesystem::exists(failed_path));
+  EXPECT_EQ(backend->current_output_path(), failed_path.string());
+
+  const auto results = read_metadata(failed_path, "trossen_sdk_episode_result");
+  ASSERT_EQ(results.size(), 1u);
+  EXPECT_EQ(results[0], result);
+  EXPECT_EQ(read_metadata(failed_path, "trossen_sdk_recording").size(), 1u);
+
+  auto other = BackendRegistry::create("trossen_mcap");
+  EXPECT_EQ(other->scan_existing_episodes(), 0u);
+  other->discard_episode();
+  EXPECT_TRUE(std::filesystem::exists(failed_path));
+
+  // A later close() of the same backend does not write or rename again.
+  backend->close();
+  EXPECT_TRUE(std::filesystem::exists(failed_path));
+}
+
+// When the rename fails, the error is printed and the finished file keeps its name.
+TEST_F(TrossenMCAPBackendTest, FailedEpisodeKeepsItsNameWhenTheRenameFails) {
+  if (::geteuid() == 0) GTEST_SKIP() << "root can rename in a read-only directory";
+  auto cfg = trossen::configuration::GlobalConfig::instance()
+               .get_as<trossen::configuration::TrossenMCAPBackendConfig>(
+                 "trossen_mcap_backend");
+  ASSERT_NE(cfg, nullptr);
+  RootDatasetRestorer restorer{cfg.get(), cfg->root, cfg->dataset_id};
+
+  cfg->root = std::filesystem::temp_directory_path().string();
+  cfg->dataset_id = "failed_episode_rename_test";
+  const auto episode_dir = std::filesystem::path(cfg->root) / cfg->dataset_id;
+  std::filesystem::remove_all(episode_dir);
+
+  auto backend = BackendRegistry::create("trossen_mcap");
+  ASSERT_NE(backend, nullptr);
+  ASSERT_TRUE(backend->open());
+  const std::filesystem::path mcap_path = backend->current_output_path();
+  EXPECT_TRUE(backend->fail_episode({{"result", "failed"}, {"reason", "camera_stall"}}));
+
+  // The open file can still be written, but no entry in the directory can be renamed.
+  std::filesystem::permissions(episode_dir, std::filesystem::perms::owner_read |
+                                              std::filesystem::perms::owner_exec);
+  testing::internal::CaptureStderr();
+  backend->close();
+  const std::string err = testing::internal::GetCapturedStderr();
+  std::filesystem::permissions(episode_dir, std::filesystem::perms::owner_all);
+
+  EXPECT_NE(err.find("could not rename the failed episode"), std::string::npos) << err;
+  EXPECT_TRUE(std::filesystem::exists(mcap_path));
+  EXPECT_EQ(backend->current_output_path(), mcap_path.string());
+  EXPECT_EQ(read_metadata(mcap_path, "trossen_sdk_episode_result").size(), 1u);
+  std::filesystem::remove_all(episode_dir);
 }

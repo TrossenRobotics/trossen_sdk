@@ -628,7 +628,8 @@ static int run_session(int argc, char** argv) {
 
     auto action = mgr.monitor_episode();
 
-    // shutdown() below saves an episode that a stop left in flight.
+    // shutdown() below ends an episode that a stop left in flight: it saves it, or fails it
+    // if a camera stopped.
     if (action == trossen::runtime::UserAction::kStop) break;
     if (action == trossen::runtime::UserAction::kReRecord) {
       // Re-record mid-episode: the episode is dropped, then a reset gives the
@@ -673,6 +674,11 @@ static int run_session(int argc, char** argv) {
       std::to_string(cfg.hardware.controls.size()) + " controls" +
       (base_component ? " + 1 base" : "")
   };
+  if (final_stats.total_episodes_failed > 0) {
+    extra_info.push_back(
+      "Episodes failed:      " + std::to_string(final_stats.total_episodes_failed) +
+      " (kept as .mcap.failed, not part of the dataset)");
+  }
   trossen::utils::print_final_summary(
     final_stats.total_episodes_completed, root, extra_info);
 

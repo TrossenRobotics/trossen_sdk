@@ -9,7 +9,9 @@
 #include <cstring>
 #include <iostream>
 #include <map>
+#include <system_error>
 #include <unordered_set>
+#include <utility>
 
 #ifdef __linux__
 #include <sys/resource.h>
@@ -320,13 +322,47 @@ void TrossenMCAPBackend::close() {
   // Every queued frame is encoded and logged before the file is closed.
   stop_video_streams(/*drain=*/true);
   std::scoped_lock lk(writer_mutex_);
+  if (!opened_) return;
+  const auto failure = std::exchange(episode_failure_, std::nullopt);
+  if (failure) {
+    auto st = writer_->writeMetadata(
+      trossen_mcap_defs::kEpisodeResultMetadataName, failure->begin(), failure->end());
+    if (st != foxglove::FoxgloveError::Ok) {
+      std::cerr << "Failed to write the episode result record: " << foxglove::strerror(st)
+                << "\n";
+    }
+  }
   close_resources();
+  // Renamed after the writer has closed it, so every <id>.mcap.failed has its summary and footer.
+  if (failure) set_failed_episode_apart();
+}
+
+bool TrossenMCAPBackend::fail_episode(const std::map<std::string, std::string>& result) {
+  std::scoped_lock lk(writer_mutex_);
+  episode_failure_ = result;
+  return true;
+}
+
+void TrossenMCAPBackend::set_failed_episode_apart() {
+  std::filesystem::path failed = path_;
+  failed += trossen_mcap_defs::kFailedEpisodeSuffix;
+  std::error_code ec;
+  std::filesystem::rename(path_, failed, ec);
+  if (ec) {
+    std::cerr << "\n[trossen_mcap] ERROR: could not rename the failed episode " << path_.string()
+              << " to " << failed.filename().string() << ": " << ec.message()
+              << ". It is still in the dataset as an ordinary episode; move it out by hand.\n"
+              << std::flush;
+    return;
+  }
+  path_ = failed;
 }
 
 void TrossenMCAPBackend::discard_episode() {
   // The file is about to be deleted, so queued frames are abandoned rather than encoded.
   stop_video_streams(/*drain=*/false);
   std::scoped_lock lk(writer_mutex_);
+  episode_failure_.reset();
   close_resources();
 
   // Determine which file to delete (works even if already closed by the sink).

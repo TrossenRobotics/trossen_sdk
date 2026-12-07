@@ -27,7 +27,8 @@ struct SessionManagerConfig : public BaseConfig {
   /// records. Zero = no rate lines.
   double stream_rates_interval{1.0};
   /// Seconds a camera stream may go without a frame during an episode before the session
-  /// stops and saves the episode. Zero = never stop for this.
+  /// stops and the episode fails: its file is kept, but out of the dataset (see
+  /// SessionManager::stop_episode()). Zero = never stop for this.
   double camera_stall_timeout{15.0};
   /// Seconds an episode's end waits for the push producers to stop, all stopping at once.
   /// A producer still stopping then is left running on its own thread and the episode is
