@@ -6,11 +6,11 @@ It has the same screens, timings, people and tasks as `~/rivet_collection_app`; 
 | File | What it does |
 |---|---|
 | `operator_app.py` | The app: HOME, LIFT check, MOVE, WHO, TASK, COUNT, SAFETY, LIVE. Moves finished real sessions to the USB stick, and recovers from camera faults (see below). `--dry-run --size 540x960` runs a fake session with no robot; add `--dry-camera-fault` for a camera that stops, and `--dry-stop-hangs` for a stop that never finishes |
-| `status_display.py` | Turns the recorder's `[status]` lines into RECORDING, RESET, GET READY, STOPPED and STARTING, known errors into plain-language problems, and `[rates]` lines into the records-per-second box |
+| `status_display.py` | Turns the recorder's `[status]` lines into RECORDING, RESET, GET READY, STOPPED and STARTING, known errors and failed episodes into plain-language problems, and `[rates]` lines into the records-per-second box |
 | `config.yaml` | People, tasks, timings, folders, the `trossen_rivet` program and its robot config. Reread at every START NEW SESSION |
 | `start_session.sh` | Names the dataset, refuses while any recorder runs, starts `session_run.sh` in tmux session `sdk_session` |
 | `session_run.sh` | Applies the arm tolerances with `~/ali/rivet_scripts/arm_limits.py apply`, logs `tegrastats`, memory, and the kernel and camera daemon messages (`<session>_kernel.log`), runs `trossen_rivet` |
-| `copy_to_usb.sh` | Copies sessions to the stick, checks every file by SHA-256 read back from the stick, then deletes them from the Rivet |
+| `copy_to_usb.sh` | Copies sessions to the stick, checks every file by SHA-256 read back from the stick, then deletes them from the Rivet. A failed episode's `<id>.mcap.failed` moves with its session like any other file |
 | `run_operator_app.sh` | Starts the app in tmux session `sdk_operator`; refuses while the LeRobot app (tmux `operator`) is up |
 | `rivet-sdk-operator-app.desktop` | Starts the app when the desktop starts; installed on the rig in `~/.config/autostart/`, with the LeRobot app's entry set to `Hidden=true` |
 
@@ -31,7 +31,7 @@ The SKIP RESET button on the screen sends `SIGUSR1` to `trossen_rivet`, which en
 | When | The app |
 |---|---|
 | A camera fails: a `grab() failed` line, a camera at 0 in 3 `[rates]` lines in a row, or a camera that did not open | Shows the problem and a countdown |
-| A camera has sent no frames for 15 s | Nothing: `trossen_rivet` stops the session itself and saves the episode (`session.camera_stall_timeout` in the robot config) |
+| A camera has sent no frames for 3 s (`session.camera_stall_timeout` in the robot config) | Shows `EPISODE n FAILED: the ... camera stopped. This episode does not count.` `trossen_rivet` stops the session itself and fails the episode: it finishes the file with a `trossen_sdk_episode_result` metadata record, renames it `<id>.mcap.failed` so nothing that looks for `*.mcap` counts it, and prints `[session] episode <n> FAILED: camera '<id>' sent no frames for <t> s. Kept as <path>, not part of the dataset.` |
 | The failures have lasted 20 s and the recorder is still recording | Sends `SIGINT`, which saves the episode as Ctrl+C does |
 | The recorder is still stopping 30 s after the stop began | Sends `SIGKILL`. With a camera thread stuck in `grab()`, `ZedPushProducer::stop()` never returns. The last episode's MCAP then has no footer: the app adds an `[operator_app] ... recorder killed` line to the session log and shows that the file needs `mcap recover` |
 | The recorder has exited | Runs `sudo -n /usr/bin/systemctl restart nvargus-daemon zed_x_daemon` (rivet-01's sudoers allows exactly this command without a password), then waits up to 40 s for the ZED SDK to list every camera serial in the robot config |

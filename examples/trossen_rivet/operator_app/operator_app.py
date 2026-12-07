@@ -15,20 +15,23 @@ Pages, one decision each:
   4 SAFETY  the robot will move: checklist, Glide buttons; YES, START
   LIVE      big status while a session runs; during a reset a SKIP RESET button starts the next episode;
             while an episode records, the records per second of every camera, arm, Glide and base stream
-HOME and LIVE also show the session's known errors (camera, arm, bumper, ...) in plain words.
+HOME and LIVE also show the session's known errors (camera, arm, bumper, ...) in plain words, and an
+episode the recorder failed as "EPISODE n FAILED".
 Finished real sessions move to the USB stick automatically (copy, byte check, delete from the robot).
 Ending an episode early, re-recording and stopping also work from the left Glide buttons.
 SKIP RESET sends SIGUSR1 to the recorder, which ends its reset.
 Camera failures (a camera did not open, grab() failed, or a camera stream reads 0 records per second)
-are recovered without a power cycle. The recorder ends the session itself, saving the episode, once a
-camera has sent no frames for RECORDER_STALL_S. If it is still running CAMERA_STOP_AFTER_S after the
-failures began and they have not cleared, the app stops it with SIGINT, which saves the episode as
-Ctrl+C does. With failed cameras the stop can hang (ZedPushProducer::stop() waits for a camera thread
-stuck in grab()), so a session with camera failures that is still stopping KILL_AFTER_S after the stop
-began is ended with SIGKILL. Its last episode's MCAP then has no footer; the app notes in the session log
-and on screen that it needs `mcap recover`. Once the recorder has exited, the app restarts the camera
-service (nvargus-daemon and zed_x_daemon) and checks that the ZED SDK lists every camera in the robot
-config again. RESTART CAMERAS on HOME does the same restart by hand.
+are recovered without a power cycle. The recorder ends the session itself once a camera has sent no
+frames for session.camera_stall_timeout in the robot config, and fails the episode: it keeps the file as
+<id>.mcap.failed, out of the dataset, and prints "[session] episode <n> FAILED: ...". If it is still
+running CAMERA_STOP_AFTER_S after the failures began and they have not cleared, the app stops it with
+SIGINT, which saves the episode as Ctrl+C does. With failed cameras the stop can hang
+(ZedPushProducer::stop() waits for a camera thread stuck in grab()), so a session with camera failures
+that is still stopping KILL_AFTER_S after the stop began is ended with SIGKILL. Its last episode's MCAP
+then has no footer; the app notes in the session log and on screen that it needs `mcap recover`. Once the
+recorder has exited, the app restarts the camera service (nvargus-daemon and zed_x_daemon) and checks
+that the ZED SDK lists every camera in the robot config again. RESTART CAMERAS on HOME does the same
+restart by hand.
 
     DISPLAY=:0 python3 operator_app.py              # on the rig
     python3 operator_app.py --dry-run --size 540x960   # screen test: fake session, no robot
@@ -55,7 +58,7 @@ from pathlib import Path
 import yaml
 
 from status_display import (COLORS, MAX_PROBLEMS, TEXT, Session, describe, newest_log, recorder_pids,
-                            recorder_running, robot_names)
+                            recorder_running, robot_names, stall_timeout)
 
 HERE = Path(__file__).resolve().parent
 POLL_MS = 250
@@ -72,9 +75,6 @@ RATE_LOW = 0.9  # a stream below this share of its expected records per second s
 
 # rivet-01's sudoers allows exactly this command without a password.
 CAMERA_RESTART = ["sudo", "-n", "/usr/bin/systemctl", "restart", "nvargus-daemon", "zed_x_daemon"]
-# trossen_rivet stops the session after a camera sends no frames for this long (session.camera_stall_timeout
-# in the robot config, 15 s when it is not set).
-RECORDER_STALL_S = 15
 CAMERA_STOP_AFTER_S = 20  # the app stops a running session whose camera failures have lasted this long
 CAMERA_QUIET_S = 5  # failures count as continuing while the newest one is at most this old
 CAMERA_FIND_S = 40  # how long to wait for every camera to be listed again after the restart
@@ -229,6 +229,7 @@ DRY_ROBOT = {
         "arms": {"follower_left": {"ip_address": "192.168.1.5"}, "follower_right": {"ip_address": "192.168.1.4"},
                  "glide_left": {"ip_address": "192.168.1.3"}, "glide_right": {"ip_address": "192.168.1.2"}},
     },
+    "session": {"camera_stall_timeout": 3.0},
     "producers": [
         {"type": "trossen_arm", "stream_id": "follower_left", "poll_rate_hz": 120.0},
         {"type": "trossen_arm", "stream_id": "follower_right", "poll_rate_hz": 120.0},
@@ -257,9 +258,9 @@ class DryRun:
     """Fake recorder for screen tests: writes a short session log and a small dataset, moves no robot.
     Prints a rates line every second while an episode records. With camera_fault, episodes last 40 s and
     in the first one the left wrist camera stops 3 s in: its rate reads 0 and grab() failures are logged,
-    as the recorder does, until the recorder's stall stop RECORDER_STALL_S later or until `stop` is set
-    (the app's SIGINT). With stop_hangs, a session stopped that way never exits until `kill` is set (the
-    app's SIGKILL)."""
+    as the recorder does, until the recorder's stall stop the robot config's camera_stall_timeout later,
+    which fails the episode and keeps it as .mcap.failed, or until `stop` is set (the app's SIGINT). With
+    stop_hangs, a session stopped that way never exits until `kill` is set (the app's SIGKILL)."""
 
     def __init__(self, camera_fault: bool = False, stop_hangs: bool = False) -> None:
         self.root = Path(tempfile.mkdtemp(prefix="operator_app_dry_"))
@@ -267,6 +268,7 @@ class DryRun:
         self.usb.mkdir()
         self.robot_config = self.root / "robot_config.json"
         self.robot_config.write_text(json.dumps(DRY_ROBOT))
+        self.stall_s = stall_timeout(self.robot_config)
         self.running = False
         self.skip = threading.Event()
         self.camera_fault = camera_fault
@@ -297,7 +299,7 @@ class DryRun:
         say("staging")
         time.sleep(3)
         say(f"session episodes={num} episode_s={ep_s} reset_s={reset_s}")
-        stalled = False
+        stall_s = None  # how long the camera had sent nothing when the recorder's stall stop came
         for ep in range(num):
             say(f"recording episode={ep}")
             start = time.monotonic()
@@ -314,18 +316,18 @@ class DryRun:
                         rates = {k: (0.0 if dead and k == "camera_left" else v * random.uniform(0.98, 1.0))
                                  for k, v in DRY_RATES.items()}
                         f.write("[rates] " + " ".join(f"{k}={v:.1f}" for k, v in rates.items()) + "\n")
-                    if dead and now - fault_at >= RECORDER_STALL_S:
-                        f.write(f"\n[session] camera 'camera_left' sent no frames for {RECORDER_STALL_S} s; "
-                                "stopping the session and saving the episode in progress.\n")
-                        stalled = True
-                if stalled:
+                    if dead and now - fault_at >= self.stall_s:
+                        f.write(f"\n[session] camera 'camera_left' sent no frames for {now - fault_at:.1f} s; "
+                                "stopping the session and failing the episode in progress.\n")
+                        stall_s = now - fault_at
+                if stall_s is not None:
                     break
                 time.sleep(0.2)
             if self.stop.is_set():
                 with log.open("a") as f:
                     f.write("\n\nStopping at user request (Ctrl+C).\n")
                 break
-            if stalled:
+            if stall_s is not None:
                 break
             if ep < num - 1:
                 say("reset rerecord=0")
@@ -335,16 +337,24 @@ class DryRun:
                         f.write("[session] skip reset requested by SIGUSR1\n")
                     time.sleep(2)  # the next episode opens its files
         say("stopping")
+        hangs = self.stop_hangs and (stall_s is not None or self.stop.is_set())
+        # The recorder renames the episode a camera stall failed to .mcap.failed once its stop finishes;
+        # killed during the stop, it leaves the .mcap.
+        failed = stall_s is not None and not hangs
+        episode_file = parent / name / ("episode_000000.mcap" + (".failed" if failed else ""))
         if not practice:
-            data = parent / name
-            data.mkdir(parents=True)
-            (data / "episode_000000.mcap").write_bytes(random.randbytes(2_000_000))
-        if self.stop_hangs and (stalled or self.stop.is_set()):
+            episode_file.parent.mkdir(parents=True)
+            episode_file.write_bytes(random.randbytes(2_000_000))
+        if hangs:
             with log.open("a") as f:
-                f.write("Stopping episode 0...\n")
+                f.write(f"Stopping {'failed ' if stall_s is not None else ''}episode {ep}...\n")
             self.kill.wait()
             self.running = False
             return
+        if failed:
+            with log.open("a") as f:
+                f.write(f"Stopping failed episode {ep}...\n\n[session] episode {ep} FAILED: camera 'camera_left' sent "
+                        f"no frames for {stall_s:.1f} s. Kept as {episode_file}, not part of the dataset.\n")
         time.sleep(2)
         say("exited")
         self.running = False
@@ -863,8 +873,8 @@ class OperatorApp:
             elif now - self.cam_first >= CAMERA_STOP_AFTER_S:
                 self.stop_recorder()
             else:
-                # A recorder that prints rates lines also stops the session itself, after RECORDER_STALL_S.
-                stop_after = RECORDER_STALL_S if s.rates_seen else CAMERA_STOP_AFTER_S
+                # A recorder that prints rates lines also stops the session itself, after its stall timeout.
+                stop_after = s.stall_s if s.rates_seen and s.stall_s > 0 else CAMERA_STOP_AFTER_S
                 left = int(stop_after - (now - self.cam_first)) + 1
                 if left > 0:
                     self.cam_message = (f"The cameras stopped. If they don't come back in {left} s, the "

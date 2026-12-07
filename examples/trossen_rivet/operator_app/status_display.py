@@ -10,12 +10,17 @@ using the "[status] <time> <what>" lines the recorder prints:
     gray    STARTING    connecting to the hardware and moving to the start pose
 Known errors in the log (camera did not open, arm limit, lift, base, ...) become short plain-language
 lines in Session.problems, for the operator to see and write on the error log sheet.
+Session.failed lists the episodes the recorder failed ("[session] episode <n> FAILED: ..."): a camera
+stopped during them, so the recorder kept their file as <id>.mcap.failed, out of the dataset. The
+screen counts them from 1.
 Session.camera_failures counts the log lines that mean the cameras stopped working, and
 Session.health_since_failure counts the camera FPS health lines printed after the newest of them (the
 recorder prints them only while frames arrive). operator_app.py uses both to restart the camera service.
 Session.rates holds the newest "[rates] <stream>=<records per second> ..." line, which the recorder prints
 once a second while an episode records, and Session.rate_rows() pairs each rate with the rate the robot
 config asks for. A camera stream at 0 in CAMERA_ZERO_LINES rate lines in a row counts as a camera failure.
+Session.stall_s is the robot config's session.camera_stall_timeout: how long a camera may send no
+frames before the recorder stops the session and fails the episode.
 It only reads the log, so it cannot affect the recording. Run alone it is a fullscreen status
 screen (Esc or q closes it); operator_app.py imports Session, newest_log and describe from here.
 
@@ -37,6 +42,8 @@ POLL_MS = 250
 COLORS = {"RECORDING": "#14a83c", "RESET": "#f2c200", "NEXT": "#1f5fbf", "STOPPED": "#c8102e", "STARTING": "#555555"}
 TEXT = {"RECORDING": "white", "RESET": "black", "NEXT": "white", "STOPPED": "white", "STARTING": "white"}
 STALE_S = 10  # a log idle this long with no recorder running is a stopped session
+# The recorder's session.camera_stall_timeout when the robot config does not set it.
+DEFAULT_STALL_S = 15.0
 
 TS = re.compile(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
 STATUS = re.compile(r"^\[status\] (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) (\w+)(.*)$")
@@ -44,11 +51,17 @@ FIELD = re.compile(r"(\w+)=(\d+)")
 SESSION_LOG = re.compile(r"[a-z0-9_]+_\d{8}_\d{4}\.log")  # not the _mem.csv / _tegrastats.log files
 
 # Known errors: (pattern, what the operator sees). The first match on a line wins. {cam} is the camera
-# the line names by serial, {arm} the arm or Glide the line names by address.
+# the line names by serial, {arm} the arm or Glide the line names by address, {stream} the stream the
+# line names by id; a pattern with named groups gives that name in group "id". {episode} is group "ep",
+# an episode number, counted from 1 as on screen.
 PROBLEMS = [
     (re.compile(r"Failed to open ZED camera S/N (\d+)"), "Camera {cam} did not open."),
     (re.compile(r"\[session\] camera '(\w+)' sent no frames"),
      "The {stream} stopped, so the session was stopped."),
+    (re.compile(r"\[session\] episode (?P<ep>\d+) FAILED: camera '(?P<id>\w+)'.*could not be moved out"),
+     "EPISODE {episode} FAILED: the {stream} stopped. Its file is still with the data: tell an engineer."),
+    (re.compile(r"\[session\] episode (?P<ep>\d+) FAILED: camera '(?P<id>\w+)'"),
+     "EPISODE {episode} FAILED: the {stream} stopped. This episode does not count."),
     (re.compile(r"\[ZedPushProducer\] grab\(\) failed"), "The cameras stopped sending pictures."),
     (re.compile(r"illegal memory access|CANNOT_START_CAMERA_STREAM"), "The camera system crashed."),
     (re.compile(r"^\[operator_app\] .* recorder killed"),
@@ -75,6 +88,7 @@ CAMERA_FAILURE = re.compile(r"Failed to open ZED camera|\[ZedPushProducer\] grab
                             r"\[session\] camera '\w+' sent no frames")
 # Each camera prints this about every 10 s while it delivers frames, and stops when grab() fails.
 CAMERA_HEALTH = re.compile(r"\[ZedPushProducer\] FPS health:")
+EPISODE_FAILED = re.compile(r"\[session\] episode (\d+) FAILED: ")
 RATES = re.compile(r"\[rates\](.*)")
 RATE = re.compile(r"([\w.-]+)=([\d.]+)")
 CAMERA_ZERO_LINES = 3  # a camera stream at 0 in this many rate lines in a row counts as a camera failure
@@ -138,6 +152,15 @@ def expected_rates(robot_config: Path | None) -> tuple[dict[str, float | None], 
     return cameras | others, set(cameras)
 
 
+def stall_timeout(robot_config: Path | None) -> float:
+    """Seconds a camera may send no frames before the recorder stops the session and fails the episode:
+    session.camera_stall_timeout in the robot config the recorder runs. 0 means the recorder never does."""
+    if robot_config is None:
+        return DEFAULT_STALL_S
+    session = json.loads(robot_config.read_text()).get("session", {})
+    return float(session.get("camera_stall_timeout", DEFAULT_STALL_S))
+
+
 def recorder_pids() -> list[int]:
     out = subprocess.run(["pgrep", "-f", RECORDER], capture_output=True, text=True).stdout
     return [int(p) for p in out.split()]
@@ -167,6 +190,8 @@ class Session:
         self.camera_failures = 0  # lines matching CAMERA_FAILURE so far
         self.health_since_failure = 0  # CAMERA_HEALTH lines after the newest CAMERA_FAILURE line
         self.expected, self.camera_streams = expected_rates(robot_config)
+        self.stall_s = stall_timeout(robot_config)
+        self.failed: list[int] = []  # episodes the recorder failed, counted from 1
         self.rates: dict[str, float] = {}  # the newest [rates] line of the episode recording now
         self.rates_mono = 0.0  # time.monotonic() when it was read
         self.rates_seen = False  # the recorder printed a rates line in this session
@@ -178,10 +203,13 @@ class Session:
         text = None
         for pattern, message in PROBLEMS:
             if m := pattern.search(line):
-                named = m.group(1) if m.lastindex else None  # a serial or an IP address, when the line has one
+                groups = m.groupdict()
+                # A serial, an IP address or a stream id, when the line has one.
+                named = groups.get("id") or (m.group(1) if m.lastindex else None)
                 cam = f"{self.cameras.get(named, 'camera')} ({named})" if named else "?"
+                episode = int(groups["ep"]) + 1 if groups.get("ep") else "?"
                 text = message.format(cam=cam, arm=self.arms.get(named, named),
-                                      stream=STREAM_NAMES.get(named, named))
+                                      stream=STREAM_NAMES.get(named, named), episode=episode)
                 break
         else:
             if (m := FAILURE.search(line)) and not NOT_A_PROBLEM.search(line):
@@ -265,6 +293,8 @@ class Session:
                     self.health_since_failure = 0
                 elif CAMERA_HEALTH.search(line):
                     self.health_since_failure += 1
+                elif m := EPISODE_FAILED.search(line):
+                    self.failed.append(int(m.group(1)) + 1)
                 self._note(line, when)
 
 
@@ -301,7 +331,10 @@ def describe(s: Session | None, running: bool) -> tuple[str, str, str, str]:
         if s.problems:
             return "STOPPED", "ERROR", "could not\nstart", s.name
         return state, "STARTING", "connecting...", s.name
-    done = "error:\nsee below" if s.problems else "session done"
+    if s.failed:
+        done = "episode failed:\nsee below"
+    else:
+        done = "error:\nsee below" if s.problems else "session done"
     return state, "STOPPED", done if (s.exited or not running) else "saving...", s.name
 
 
