@@ -285,6 +285,11 @@ lift's own measurement.** All three are what the base did, not what it was told.
 
 ## Troubleshooting
 
+**All three cameras drop frames at the same moments, mostly while the robot moves**
+Apply [`system/nvargus-daemon.service.d/capture-priority.conf`](system/nvargus-daemon.service.d/capture-priority.conf)
+on the Jetson; the file explains the cause and how to install and remove it. Without it,
+auto exposure's sensor writes wait behind the ZED SDK's I2C reads, and capture falls behind.
+
 **`Could not find a package configuration file provided by "trossen_base"`**
 Configure-time failure: the library is not installed. It is a private dependency
 and is not fetched automatically.
