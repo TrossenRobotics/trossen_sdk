@@ -10,7 +10,8 @@ Pages, one decision each:
             NOTHING IN THE WAY or HOW TO MOVE THE ROBOT
   MOVE      FlySky remote animation (power on, all switches up, joysticks) and driving back to a safe spot
   1 WHO     tap your name (people in config.yaml)
-  2 TASK    pick the task (tasks in config.yaml) and PRACTICE (recorded, then deleted) or REAL DATA
+  2 TASK    pick the task (tasks in config.yaml) and PRACTICE (recorded, then deleted) or REAL DATA;
+            the task list scrolls (drag it) when it is taller than the space on screen
   3 COUNT   how many episodes (episode_choices per task in config.yaml)
   4 SAFETY  the robot will move: checklist, Glide buttons; YES, START
   LIVE      big status while a session runs; during a reset a SKIP RESET button starts the next episode;
@@ -72,6 +73,7 @@ ORANGE = "#e07000"
 LIGHT = "#d0d0d0"
 GREEN_TEXT, YELLOW_TEXT, RED_TEXT, GRAY_TEXT = "#7dff9a", "#ffd24d", "#ff8080", "#aaaaaa"
 RATE_LOW = 0.9  # a stream below this share of its expected records per second shows yellow
+DRAG_PX = 20  # in a scrolling list, a press that moves farther than this scrolls instead of pressing
 
 # rivet-01's sudoers allows exactly this command without a password.
 CAMERA_RESTART = ["sudo", "-n", "/usr/bin/systemctl", "restart", "nvargus-daemon", "zed_x_daemon"]
@@ -379,6 +381,7 @@ class OperatorApp:
             self.root.attributes("-fullscreen", True)
             w = min(self.root.winfo_screenwidth(), self.root.winfo_screenheight())
         self.root.bind("<Escape>", lambda _: self.root.destroy())
+        self.root.bind_all("<ButtonPress-1>", lambda _: setattr(self, "drag_moved", False), add="+")
         self.w = w
         self.f_huge = ("DejaVu Sans", -(w // 7), "bold")
         self.f_big = ("DejaVu Sans", -(w // 11), "bold")
@@ -406,6 +409,8 @@ class OperatorApp:
         self.usb_checked = 0.0
         self.message = ("", "white")
         self.last_error = ""  # the newest traceback printed by tick(), so a repeating error prints once
+        self.scroll_pos: dict[str, float] = {}  # scroll_area() position per page, until START NEW SESSION
+        self.drag_moved = False  # the current press has moved more than DRAG_PX in a scroll_area()
 
         # camera recovery
         self.cam_busy = False  # a camera restart is running
@@ -487,18 +492,87 @@ class OperatorApp:
 
         tick(0)
 
-    def choice_grid(self, items: list, selected, on_pick, cols: int = 2, label=str) -> None:
-        grid = tk.Frame(self.body, bg=BG)
+    def choice_grid(self, items: list, selected, on_pick, cols: int = 2, label=str, parent=None) -> None:
+        """A grid of choice buttons in parent (the page body by default). A press that turned into a
+        scroll of a scroll_area() doesn't pick."""
+        grid = tk.Frame(parent or self.body, bg=BG)
         grid.pack(fill="x", padx=20)
         for i, item in enumerate(items):
             on = item == selected
             tk.Button(grid, text=label(item), font=self.f_bold, bg=BLUE if on else LIGHT,
                       fg="white" if on else "black", activebackground=BLUE if on else "#e0e0e0",
                       activeforeground="white" if on else "black", relief="flat", bd=0, pady=14,
-                      wraplength=(self.w - 80) // cols, command=lambda it=item: on_pick(it)).grid(
+                      wraplength=(self.w - 80) // cols,
+                      command=lambda it=item: None if self.drag_moved else on_pick(it)).grid(
                 row=i // cols, column=i % cols, sticky="ew", padx=6, pady=6)
         for c in range(cols):
             grid.columnconfigure(c, weight=1, uniform="choices")
+
+    def scroll_area(self, key: str) -> tk.Frame:
+        """Fill the rest of the page with an area that scrolls up and down; returns the frame to fill.
+
+        Pack the page's fixed parts first (side="bottom" for those below), so they stay on screen.
+        On the touchscreen, drag anywhere in the area to scroll it; a press that moves more than DRAG_PX
+        scrolls and doesn't press the button it started on. The mouse wheel and the scrollbar on the right
+        also scroll it. The scrollbar shows only when the content is taller than the area. The position
+        is kept under key until START NEW SESSION, so a pick that redraws the page keeps the list where
+        it was."""
+        outer = tk.Frame(self.body, bg=BG)
+        outer.pack(fill="both", expand=True)
+        canvas = tk.Canvas(outer, bg=BG, highlightthickness=0, bd=0, yscrollincrement=40)
+        bar = tk.Scrollbar(outer, orient="vertical", width=40, command=canvas.yview, troughcolor=PANEL,
+                           bg=LIGHT, activebackground="white", relief="flat", bd=0)
+        canvas.pack(side="left", fill="both", expand=True)
+        inner = tk.Frame(canvas, bg=BG)
+        item = canvas.create_window(0, 0, window=inner, anchor="nw")
+        tag = f"scroll_area_{key}"
+        start = {"y": 0, "restored": False}
+
+        def on_view(first, last) -> None:
+            bar.set(first, last)
+            if start["restored"]:
+                self.scroll_pos[key] = float(first)
+
+        def fit(_=None) -> None:
+            canvas.itemconfigure(item, width=canvas.winfo_width())
+            canvas.configure(scrollregion=(0, 0, canvas.winfo_width(), inner.winfo_reqheight()))
+            if inner.winfo_reqheight() > canvas.winfo_height() > 1:
+                if not bar.winfo_ismapped():
+                    bar.pack(side="right", fill="y", before=canvas)
+            elif bar.winfo_ismapped():
+                bar.pack_forget()
+            # Every widget in the area gets the drag bindings, including buttons added after this call.
+            todo = [inner]
+            while todo:
+                w = todo.pop()
+                if tag not in w.bindtags():
+                    w.bindtags((tag,) + w.bindtags())
+                todo.extend(w.winfo_children())
+            if not start["restored"] and canvas.winfo_height() > 1:
+                start["restored"] = True
+                canvas.yview_moveto(self.scroll_pos.get(key, 0.0))
+
+        def press(e) -> None:
+            start["y"] = e.y_root
+            canvas.scan_mark(0, e.y_root)
+
+        def motion(e) -> None:
+            if abs(e.y_root - start["y"]) > DRAG_PX:
+                self.drag_moved = True
+            if self.drag_moved:
+                canvas.scan_dragto(0, e.y_root, gain=1)
+
+        def wheel(e) -> None:
+            canvas.yview_scroll(-3 if e.num == 4 else 3, "units")
+
+        canvas.configure(yscrollcommand=on_view)
+        canvas.bind("<Configure>", fit)
+        inner.bind("<Configure>", fit)
+        for seq, fn in (("<ButtonPress-1>", press), ("<B1-Motion>", motion), ("<Button-4>", wheel),
+                        ("<Button-5>", wheel)):
+            self.root.bind_class(tag, seq, fn)
+        canvas.bindtags((tag,) + canvas.bindtags())
+        return inner
 
     # ---------- pages ----------
     def page_home(self) -> None:
@@ -543,15 +617,19 @@ class OperatorApp:
 
     def page_task(self) -> None:
         self.title("2 of 4.  What are we doing?")
-        self.choice_grid(self.cfg["tasks"], self.task, self.pick_task, cols=1,
-                         label=lambda t: f"{t['name']}\n{fmt_min(t['episode_s'])} episodes, "
-                                         f"{fmt_min(t['reset_s'])} resets")
-        tk.Label(self.body, text="Practice or real data?", font=self.f_bold, bg=BG, fg="white").pack(
-            anchor="w", padx=20, pady=(30, 6))
+        # BACK and NEXT, then the practice choice, are packed at the bottom first, so they stay on screen
+        # however many tasks config.yaml lists; the task list scrolls in the space between.
+        self.nav("who", lambda: self.show("count"), next_ok=self.task is not None)
+        mode = tk.Frame(self.body, bg=BG)
+        mode.pack(side="bottom", fill="x")
+        tk.Label(mode, text="Practice or real data?", font=self.f_bold, bg=BG, fg="white").pack(
+            anchor="w", padx=20, pady=(20, 6))
         self.choice_grid([True, False], self.practice,
                          lambda p: (setattr(self, "practice", p), self.show("task")),
-                         label=lambda p: "PRACTICE\nnot saved" if p else "REAL DATA\nsaved")
-        self.nav("who", lambda: self.show("count"), next_ok=self.task is not None)
+                         label=lambda p: "PRACTICE\nnot saved" if p else "REAL DATA\nsaved", parent=mode)
+        self.choice_grid(self.cfg["tasks"], self.task, self.pick_task, cols=1,
+                         label=lambda t: f"{t['name']}\n{fmt_min(t['episode_s'])} episodes, "
+                                         f"{fmt_min(t['reset_s'])} resets", parent=self.scroll_area("task"))
 
     def pick_task(self, task: dict) -> None:
         if task is not self.task:
@@ -700,6 +778,7 @@ class OperatorApp:
         self.parent = Path(self.cfg["collection_folder"])
         self.operators = self.cfg["people"]
         self.message = ("", "white")
+        self.scroll_pos.clear()
         self.show("lift")
 
     def running(self) -> bool:
