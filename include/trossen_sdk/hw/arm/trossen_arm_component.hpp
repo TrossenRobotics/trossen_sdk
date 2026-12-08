@@ -60,6 +60,7 @@ public:
    *   "staged_position": [0, 1.0, 0.5, 0.6, 0, 0, 0],  // optional, joint-space
    *   "staging_time_s": 2.0,       // optional, default 2.0 (stage / rest move)
    *   "write_moving_time_s": 0.1,  // optional, default 0.0 (per-tick smoothing)
+   *   "max_command_velocity_rad_s": 6.0,  // optional, default 0.0 (off); teleop followers
    *   "actuated": false,           // optional, default true (false = read-only arm)
    *
    *   // Host-side clamp on outgoing position commands. Optional; one entry per
@@ -175,6 +176,11 @@ private:
   /// No-op when both are empty, and per joint when that entry is NaN.
   void clamp_command(std::vector<double>& pos) const;
 
+  /// Limit how far each arm joint of `pos` moves from the previous write, in place, to
+  /// max_command_velocity_rad_s_ times the time since that write (at most 3 ms).
+  /// No-op when the limit is 0.
+  void limit_command_velocity(std::vector<double>& pos);
+
   /// Set the control mode of every joint, or of the arm joints only when this
   /// arm has no gripper (there is no gripper motor to put in a mode).
   void set_modes(trossen_arm::Mode mode);
@@ -255,6 +261,14 @@ private:
   /// Leader-side teleop gripper scaling (see ArmConfig::gripper_input_max). 0 = off.
   float gripper_input_max_{0.0f};
   float gripper_output_max_{0.0f};
+
+  /// Teleop follower velocity limit on arm-joint commands, in rad/s
+  /// (see ArmConfig::max_command_velocity_rad_s). 0 = off.
+  float max_command_velocity_rad_s_{0.0f};
+  /// Last limited arm command and its steady-clock time in seconds, the reference for the
+  /// next write. Empty until the first write after prepare_for_teleop().
+  std::vector<double> limited_command_;
+  double limited_command_s_{0.0};
 
   /// Whether prepare_for_teleop() put this arm's gripper into effort mode, so
   /// end_teleop() releases it only when it was actually engaged. Not merely

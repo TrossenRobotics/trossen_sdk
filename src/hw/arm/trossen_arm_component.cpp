@@ -12,6 +12,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -29,6 +30,11 @@ double now_seconds() {
   using std::chrono::steady_clock;
   return duration<double>(steady_clock::now().time_since_epoch()).count();
 }
+
+/// Most time, in seconds, credited to one write by the command velocity limit: about
+/// three teleop ticks at 1000 Hz. After a stall the command catches up over several
+/// writes at the limit instead of covering the whole stall in one jump.
+constexpr double kMaxLimitStepS{0.003};
 
 /// Resolve a model name against the driver's own Model <-> name map, so every
 /// model the installed driver knows is accepted and the set cannot drift when
@@ -194,6 +200,13 @@ void TrossenArmComponent::configure(const nlohmann::json& config) {
 
   if (config.contains("actuated")) {
     actuated_ = config.at("actuated").get<bool>();
+  }
+  if (config.contains("max_command_velocity_rad_s")) {
+    max_command_velocity_rad_s_ = config.at("max_command_velocity_rad_s").get<float>();
+    if (max_command_velocity_rad_s_ < 0.0f || !std::isfinite(max_command_velocity_rad_s_)) {
+      throw std::runtime_error(
+        "TrossenArmComponent: 'max_command_velocity_rad_s' must be non-negative and finite");
+    }
   }
 
   const size_t njoints = static_cast<size_t>(driver_->get_num_joints());
@@ -439,6 +452,7 @@ void TrossenArmComponent::write_joint(const std::vector<float>& cmd) {
   if (smoothing_enabled_) {
     cmd_filt_.filter(pos_d, now_seconds());
   }
+  limit_command_velocity(pos_d);
   const data::Timestamp sent_ts = data::make_timestamp_now();
   command_positions(pos_d, write_moving_time_s_, false);
   std::lock_guard<std::mutex> lock(sent_command_mutex_);
@@ -479,6 +493,22 @@ void TrossenArmComponent::command_positions(
   // dropped here rather than rejected.
   driver_->set_arm_positions(
     std::vector<double>(positions.begin(), positions.end() - 1), goal_time, blocking);
+}
+
+void TrossenArmComponent::limit_command_velocity(std::vector<double>& pos) {
+  if (max_command_velocity_rad_s_ <= 0.0f) return;
+  const double now = now_seconds();
+  // The gripper is the last joint and moves in meters, so only the arm joints are limited.
+  const size_t n_arm = pos.size() - 1;
+  if (limited_command_.size() == n_arm) {
+    const double dt = std::min(now - limited_command_s_, kMaxLimitStepS);
+    const double max_step = max_command_velocity_rad_s_ * dt;
+    for (size_t i = 0; i < n_arm; ++i) {
+      pos[i] = std::clamp(pos[i], limited_command_[i] - max_step, limited_command_[i] + max_step);
+    }
+  }
+  limited_command_.assign(pos.begin(), pos.begin() + static_cast<std::ptrdiff_t>(n_arm));
+  limited_command_s_ = now;
 }
 
 void TrossenArmComponent::clamp_command(std::vector<double>& pos) const {
@@ -554,6 +584,7 @@ void TrossenArmComponent::prepare_for_teleop() {
   // adaptive cutoff wide, and effectively disables the smoothing for the first
   // ticks of the session — when the arm is nearest the operator.
   cmd_filt_.reset();
+  limited_command_.clear();
   if (!actuated_) {
     // Passive leader: the arm joints have no motors, so putting them in
     // position mode is harmless and keeps their positions readable. What we

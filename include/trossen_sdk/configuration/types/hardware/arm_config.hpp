@@ -27,6 +27,7 @@ namespace trossen::configuration {
  *   "staging_time_s": 2.0,                                // optional
  *   "episode_lifecycle_enabled": true,                    // optional, default false
  *   "write_moving_time_s": 0.1,                           // optional, default 0.0
+ *   "max_command_velocity_rad_s": 6.0,                    // optional, default 0.0 (off)
  *   "actuated": false,                                    // optional, default true
  *
  *   // Leader gripper force feedback — optional, off by default
@@ -89,10 +90,6 @@ struct ArmConfig {
   /// per-tick motion between successive writes. Opt-in; defaults to 0.0 to
   /// preserve prior immediate-apply behavior byte-for-byte. Validated as
   /// non-negative and finite by TrossenArmComponent::configure().
-  /// Tuning trap: keep this below the session's control period. A per-tick
-  /// trajectory time longer than the interval to the next write means each goal
-  /// is superseded before it is reached, so the arm perpetually chases a moving
-  /// target and never settles.
   float write_moving_time_s{0.0f};
 
   /// @brief Whether the arm has actuators. A passive leader (e.g. the
@@ -129,6 +126,13 @@ struct ArmConfig {
   /// recorded leader joints stay raw.
   float gripper_input_max{0.0f};
   float gripper_output_max{0.0f};
+
+  /// @brief Teleop follower only: the fastest rate, in rad/s per arm joint, at which
+  /// write_joint() moves the command away from the previous one (0 = off). The gripper is
+  /// not limited. The time credited to one write is at most 3 ms, so after a pause in the
+  /// writes the command catches up over several writes instead of jumping. A writer slower
+  /// than about 333 Hz is therefore slowed down; leave this off for policy playback.
+  float max_command_velocity_rad_s{0.0f};
 
   /// @brief Opt-in one-Euro adaptive low-pass on the positions written by
   /// write_joint(). Off by default: it adds lag, and every arm commanded from a
@@ -271,6 +275,9 @@ struct ArmConfig {
     }
     if (j.contains("gripper_input_max")) j.at("gripper_input_max").get_to(c.gripper_input_max);
     if (j.contains("gripper_output_max")) j.at("gripper_output_max").get_to(c.gripper_output_max);
+    if (j.contains("max_command_velocity_rad_s")) {
+      j.at("max_command_velocity_rad_s").get_to(c.max_command_velocity_rad_s);
+    }
     if (j.contains("gripper_feedback_offset")) {
       j.at("gripper_feedback_offset").get_to(c.gripper_feedback_offset);
     }
@@ -331,6 +338,10 @@ struct ArmConfig {
     if (gripper_output_max > 0.0f) {
       j["gripper_input_max"] = gripper_input_max;
       j["gripper_output_max"] = gripper_output_max;
+    }
+    // Emit the command velocity limit only when set.
+    if (max_command_velocity_rad_s > 0.0f) {
+      j["max_command_velocity_rad_s"] = max_command_velocity_rad_s;
     }
     // Emit staging only when configured. TrossenArmComponent::configure()
     // rejects a present-but-wrong-length staged_position, so an empty array

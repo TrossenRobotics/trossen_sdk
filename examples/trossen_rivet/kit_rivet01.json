@@ -64,7 +64,10 @@
     "command_mapping": {
         "arm_joints": {
             "mode": "absolute",
-            "scaling": "Glide joint_0 to joint_5 copied 1:1 to the follower joint of the same index, then clamped",
+            "scaling": "Glide joint_0 to joint_5 copied 1:1 to the follower joint of the same index, then clamped, then limited to max_command_velocity_rad_s from the previous command",
+            "max_command_velocity_rad_s": 6.0,
+            "note_velocity_limit": "joint_0 to joint_5 only; at most 3 ms is credited per command, so after a pause in commands the goal catches up at 6.0 rad/s instead of jumping",
+            "goal_time_s": 0.03,
             "follower_left_position_min": [-1.1, null, null, -1.5358897, -1.5358897, -3.1066861, 0.0],
             "follower_left_position_max": [0.8, 3.1066861, 2.3212879, 1.5358897, 1.5358897, 3.1066861, 0.044],
             "follower_right_position_min": [-0.8, null, null, -1.5358897, -1.5358897, -3.1066861, 0.0],
