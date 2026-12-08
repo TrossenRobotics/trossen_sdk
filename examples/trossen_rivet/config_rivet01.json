@@ -24,9 +24,9 @@
                 "ip_address": "192.168.1.4",
                 "model": "pro",
                 "end_effector": "pro_follower_compliant_zed_x_nano",
-                "write_moving_time_s": 0.3,
+                "write_moving_time_s": 0.01,
                 "staging_time_s": 2.0,
-                "smoothing_enabled": true,
+                "smoothing_enabled": false,
                 "smoothing_gripper": false,
                 "smoothing_min_cutoff_hz": 1.0,
                 "smoothing_beta": 0.9,
@@ -63,9 +63,9 @@
                 "ip_address": "192.168.1.5",
                 "model": "pro",
                 "end_effector": "pro_follower_compliant_zed_x_nano",
-                "write_moving_time_s": 0.3,
+                "write_moving_time_s": 0.01,
                 "staging_time_s": 2.0,
-                "smoothing_enabled": true,
+                "smoothing_enabled": false,
                 "smoothing_gripper": false,
                 "smoothing_min_cutoff_hz": 1.0,
                 "smoothing_beta": 0.9,
@@ -333,7 +333,6 @@
         "max_duration": 30.0,
         "max_episodes": 5,
         "backend_type": "trossen_mcap",
-        "reset_duration": 5.0,
-        "camera_stall_timeout": 3.0
+        "reset_duration": 5.0
     }
 }
