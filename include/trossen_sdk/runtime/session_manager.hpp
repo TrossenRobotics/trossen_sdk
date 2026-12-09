@@ -720,12 +720,25 @@ private:
    */
   std::vector<std::shared_ptr<hw::HardwareComponent>> collect_lifecycle_components_() const;
 
-  /// @brief True once a recorded component reports a session_fault(); prints the first
-  /// fault found, once.
+  /// @brief True once a recorded component reports a session_fault() or a producer's poll()
+  /// has thrown; prints the first fault found, once.
   bool hardware_faulted_();
 
   /// @brief Set once hardware_faulted_() has reported a fault.
   std::atomic<bool> hardware_fault_reported_{false};
+
+  /// @brief Records the first exception a producer's poll() throws; later ones are ignored.
+  /// Called on scheduler threads.
+  /// @param stream_id The failing producer's stream id.
+  /// @param what The exception's message.
+  void latch_producer_fault_(const std::string& stream_id, const std::string& what);
+
+  /// @brief Guards producer_fault_.
+  std::mutex producer_fault_mutex_;
+
+  /// @brief "producer '<stream_id>' failed: <message>" for the first producer poll() that
+  /// threw; empty until one does, and never cleared.
+  std::string producer_fault_;
 
   /// @brief Records per stream since the last rate report, counted as producers emit them.
   /// Shared with the emit callbacks, which can run until the producers have stopped.

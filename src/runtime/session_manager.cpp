@@ -550,12 +550,20 @@ bool SessionManager::start_episode() {
     // The outer lambda owns observers_snapshot by value (its lifetime spans the task);
     // the inner lambda captures it by reference since poll() invokes emit synchronously
     // and never stores it, avoiding a per-tick vector copy.
+    // An exception leaving a scheduler thread would end the process and leave the open
+    // episode without a footer; it is latched instead, and hardware_faulted_() stops the
+    // session and saves the episode.
     scheduler_->add_task(pt.period,
-      [producer = pt.producer, sink_ptr, rates = stream_rates_, observers_snapshot]() {
-        producer->poll(
-          [sink_ptr, &rates, &observers_snapshot](std::shared_ptr<data::RecordBase> rec) {
-            fan_out_record_(sink_ptr, rates.get(), observers_snapshot, std::move(rec));
-          });
+      [this, producer = pt.producer, sink_ptr, rates = stream_rates_, observers_snapshot]() {
+        try {
+          producer->poll(
+            [sink_ptr, &rates, &observers_snapshot](std::shared_ptr<data::RecordBase> rec) {
+              fan_out_record_(sink_ptr, rates.get(), observers_snapshot, std::move(rec));
+            });
+        } catch (const std::exception& e) {
+          const auto meta = producer->metadata();
+          latch_producer_fault_(meta ? meta->id : std::string{"unknown"}, e.what());
+        }
       }, pt.opts);
   }
 
@@ -1206,8 +1214,22 @@ void SessionManager::fail_episode_for_camera_stall_(const std::string& camera_id
             << (failed ? " and failing the episode in progress." : ".") << std::endl;
 }
 
+void SessionManager::latch_producer_fault_(const std::string& stream_id, const std::string& what) {
+  std::lock_guard<std::mutex> lock(producer_fault_mutex_);
+  if (producer_fault_.empty()) producer_fault_ = "producer '" + stream_id + "' failed: " + what;
+}
+
 bool SessionManager::hardware_faulted_() {
   if (hardware_fault_reported_.load()) return true;
+  {
+    std::lock_guard<std::mutex> lock(producer_fault_mutex_);
+    if (!producer_fault_.empty()) {
+      std::cerr << "\n[session] " << producer_fault_
+                << "; stopping the session and saving the episode in progress." << std::endl;
+      hardware_fault_reported_.store(true);
+      return true;
+    }
+  }
   auto check = [this](const std::shared_ptr<hw::HardwareComponent>& c) {
     if (!c) return false;
     const auto fault = c->session_fault();
