@@ -24,6 +24,11 @@ namespace ba = teleop::base_axis;
 
 namespace {
 
+/// How long configure() keeps clearing the base's latched faults and retrying
+/// after the base first fails to come up, and the wait between tries, in seconds.
+constexpr double kFaultClearWindowS{60.0};
+constexpr double kFaultClearRetryS{5.0};
+
 /// Monotonic nanoseconds. steady_clock rather than system_clock on purpose:
 /// this measures an interval, and a wall-clock step (NTP settling on a Jetson
 /// that just booted) must not read as a stale command.
@@ -165,12 +170,38 @@ void TrossenBaseComponent::configure(const nlohmann::json& config) {
   driver_ = std::make_shared<trossen_base::TrossenBase>();
   try {
     driver_->configure(use_lidar_, /*clear_faults=*/false, ready_timeout_s_);
-  } catch (const std::exception& e) {
+  } catch (const std::exception& first) {
+    // A fault latched by an earlier run (a power hub channel tripped while the
+    // arms were power cycled) blocks startup until it is cleared. The driver
+    // refuses to clear a fault whose condition is still present, which lasts
+    // a while after the arms come back, so the clear is repeated for a while.
+    std::cerr << "TrossenBaseComponent '" << id << "': base did not come up ("
+              << first.what() << "); clearing latched faults and retrying for up to "
+              << kFaultClearWindowS << " s" << std::endl;
     driver_.reset();
-    throw std::runtime_error(
-      "TrossenBaseComponent '" + id + "': base failed to configure within " +
-      std::to_string(ready_timeout_s_) + "s. Check that the base is powered on, "
-      "not e-stopped, and that can0 is up. " + e.what());
+  }
+  const auto clear_deadline = std::chrono::steady_clock::now() +
+    std::chrono::duration<double>(kFaultClearWindowS);
+  while (!driver_) {
+    auto driver = std::make_shared<trossen_base::TrossenBase>();
+    try {
+      driver->configure(use_lidar_, /*clear_faults=*/true, ready_timeout_s_);
+      driver_ = driver;
+    } catch (const std::exception& e) {
+      const auto retry_at = std::chrono::steady_clock::now() +
+        std::chrono::duration<double>(kFaultClearRetryS);
+      if (retry_at > clear_deadline) {
+        throw std::runtime_error(
+          "TrossenBaseComponent '" + id + "': base failed to configure within " +
+          std::to_string(ready_timeout_s_) + "s, also after clearing its faults for " +
+          std::to_string(kFaultClearWindowS) + "s. Check that the base is powered "
+          "on, not e-stopped, and that can0 is up. " + e.what());
+      }
+      std::cerr << "TrossenBaseComponent '" << id << "': base still did not come up ("
+                << e.what() << "); clearing latched faults and retrying in "
+                << kFaultClearRetryS << " s" << std::endl;
+      std::this_thread::sleep_until(retry_at);
+    }
   }
 
   // The base refuses every motion command until the lift is homed.

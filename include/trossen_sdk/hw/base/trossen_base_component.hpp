@@ -125,11 +125,14 @@ public:
   /**
    * @brief Connect to the base, wait for it to report ready, start servicing it,
    *        and (unless `home_on_configure` is false) home the swerve modules.
+   *        If the base does not come up, its latched faults are cleared and it
+   *        is configured again every 5 s for up to 60 s.
    *
    * @throws std::runtime_error if the base does not become ready within
-   *         `ready_timeout_s`, if the lift is not homed, if homing is requested
-   *         and does not complete, if any configured limit is not positive, or
-   *         if `max_lift_mps` exceeds the base's lift velocity maximum.
+   *         `ready_timeout_s` by the end of those retries, if the lift is not homed, if
+   *         homing is requested and does not complete, if any configured limit
+   *         is not positive, or if `max_lift_mps` exceeds the base's lift
+   *         velocity maximum.
    */
   void configure(const nlohmann::json& config) override;
 
