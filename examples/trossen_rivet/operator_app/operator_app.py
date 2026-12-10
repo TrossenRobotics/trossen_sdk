@@ -685,7 +685,7 @@ class OperatorApp:
         for child in self.live_box.winfo_children():
             child.destroy()
         if self.state == "RESET":
-            tk.Label(self.live_box, text="Reset done?\nPress SKIP RESET to\nstart the next episode.",
+            tk.Label(self.live_box, text="Reset done? Stop the base\nand let go of the joystick,\nthen press SKIP RESET.",
                      font=self.f_title, bg=BG, fg=COLORS["RESET"], justify="center",
                      wraplength=self.w - 60).pack(fill="x", pady=(0, 10))
             self.big_button(self.live_box, "SKIP RESET  >  START NEXT EPISODE", BLUE, self.skip_reset).pack(
@@ -693,9 +693,10 @@ class OperatorApp:
             tk.Label(self.live_box, text="(or press RIGHT on the left Glide)", font=self.f_text, bg=BG,
                      fg="white", wraplength=self.w - 60).pack(pady=(6, 0))
         elif self.state == "NEXT":
-            tk.Label(self.live_box, text="Saving the last episode.\nHold the Glides at neutral:\nthe next "
-                                         "episode starts\nin a few seconds.", font=self.f_title, bg=BG,
-                     fg="#9fd0ff", justify="center", wraplength=self.w - 60).pack(fill="x")
+            tk.Label(self.live_box, text="Saving the last episode.\nKeep the base still and\nthe Glides at "
+                                         "neutral:\nthe next episode starts\nin a few seconds.",
+                     font=self.f_title, bg=BG, fg="#9fd0ff", justify="center",
+                     wraplength=self.w - 60).pack(fill="x")
         elif self.state == "RECORDING":
             # Two lines, so the problems box and the rates box under it still fit on the screen.
             tk.Label(self.live_box, text="Left Glide: RIGHT = end the episode early,\nLEFT = redo it, "
