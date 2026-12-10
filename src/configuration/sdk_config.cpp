@@ -210,6 +210,10 @@ void SdkConfig::populate_global_config() const {
     bj["video_codec"] = b.video_codec;
     bj["video_queue_frames"] = b.video_queue_frames;
     bj["kit_file"] = b.kit_file;
+    if (b.video_forward) {
+      bj["video_forward"] = {
+        {"port", b.video_forward->port}, {"streams", b.video_forward->streams}};
+    }
     gc_json["trossen_mcap_backend"] = bj;
   }
 

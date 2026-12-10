@@ -36,6 +36,7 @@
 #include "trossen_sdk/io/backends/trossen_mcap/trossen_mcap_schemas.hpp"
 #include "trossen_sdk/utils/depth_quantization.hpp"
 #include "trossen_sdk/utils/video_encoder.hpp"
+#include "trossen_sdk/utils/video_forwarder.hpp"
 
 namespace trossen::io::backends {
 
@@ -343,6 +344,13 @@ private:
   void video_stream_loop(VideoStream& stream);
 
   /**
+   * @brief Warn about forwarded streams that got no video, then stop the forwarder.
+   *
+   * Caller must have joined every encoder thread (stop_video_streams()).
+   */
+  void reset_forwarder();
+
+  /**
    * @brief Convert and encode one frame. Runs on the stream's thread without writer_mutex_.
    *
    * @param stream The stream the frame belongs to
@@ -503,6 +511,10 @@ private:
 
   /// @brief Streams whose encoder could not be created; their frames are dropped
   std::unordered_map<std::string, bool> video_encode_failed_;
+
+  /// @brief Sends logged color packets to a live receiver when `video_forward` is set; built at
+  /// the end of open(), reset in close() and discard_episode() after the encoder threads join.
+  std::unique_ptr<utils::VideoForwarder> forwarder_;
 
   /// @brief Helper to identify depth topics
   static bool is_depth_topic(const std::string& topic);

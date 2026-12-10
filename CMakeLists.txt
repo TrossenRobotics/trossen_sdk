@@ -68,6 +68,7 @@ add_library(trossen_sdk SHARED
   src/hw/host/log_producer.cpp
   src/utils/log_capture.cpp
   src/utils/timed_call.cpp
+  src/utils/video_forwarder.cpp
   src/hw/teleop/teleop_factory.cpp
   src/hw/camera/opencv_camera_component.cpp
   src/hw/camera/opencv_producer.cpp

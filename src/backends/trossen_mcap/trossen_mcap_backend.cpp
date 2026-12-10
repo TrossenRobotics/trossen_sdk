@@ -80,6 +80,11 @@ TrossenMCAPBackend::TrossenMCAPBackend(
   if (!cfg_->task_description.empty()) {
     std::cout << "Task Description: " << cfg_->task_description << std::endl;
   }
+  if (cfg_->video_forward) {
+    std::cout << "Video Forward: port " << cfg_->video_forward->port << ", streams";
+    for (const auto& id : cfg_->video_forward->streams) std::cout << " " << id;
+    std::cout << std::endl;
+  }
   std::cout << "======================================================" << std::endl;
   }
 TrossenMCAPBackend::~TrossenMCAPBackend() { close(); }
@@ -107,6 +112,19 @@ void TrossenMCAPBackend::stop_video_streams(bool drain) {
                 << " this episode; the encoder could not keep up\n";
     }
   }
+}
+
+void TrossenMCAPBackend::reset_forwarder() {
+  // Runs after stop_video_streams(), so no encoder thread can still call forward().
+  if (!forwarder_) return;
+  const std::vector<std::string> seen = forwarder_->streams_seen();
+  for (const auto& id : cfg_->video_forward->streams) {
+    if (std::find(seen.begin(), seen.end(), id) == seen.end()) {
+      std::cerr << "trossen_mcap_backend 'video_forward': stream '" << id
+                << "' had no video this episode; check the id against the camera stream ids\n";
+    }
+  }
+  forwarder_.reset();
 }
 
 void TrossenMCAPBackend::preprocess_episode()
@@ -265,6 +283,18 @@ bool TrossenMCAPBackend::open() {
     }
   }
 
+  // Last, so nothing after it can fail and leave a forwarder behind. A forwarder that cannot
+  // start costs only the live view; the episode records as usual.
+  if (cfg_->video_forward && cfg_->records_video()) {
+    try {
+      forwarder_ = std::make_unique<utils::VideoForwarder>(utils::VideoForwarder::Params{
+        cfg_->video_forward->port, cfg_->video_forward->streams,
+        cfg_->color_is_h265() ? utils::VideoCodec::H265 : utils::VideoCodec::H264});
+    } catch (const std::exception& e) {
+      std::cerr << "trossen_mcap_backend " << e.what() << "; recording without the live view\n";
+    }
+  }
+
   return true;
 }
 
@@ -321,6 +351,7 @@ void TrossenMCAPBackend::close_resources() {
 void TrossenMCAPBackend::close() {
   // Every queued frame is encoded and logged before the file is closed.
   stop_video_streams(/*drain=*/true);
+  reset_forwarder();
   std::scoped_lock lk(writer_mutex_);
   if (!opened_) return;
   const auto failure = std::exchange(episode_failure_, std::nullopt);
@@ -361,6 +392,7 @@ void TrossenMCAPBackend::set_failed_episode_apart() {
 void TrossenMCAPBackend::discard_episode() {
   // The file is about to be deleted, so queued frames are abandoned rather than encoded.
   stop_video_streams(/*drain=*/false);
+  reset_forwarder();
   std::scoped_lock lk(writer_mutex_);
   episode_failure_.reset();
   close_resources();
@@ -1031,15 +1063,25 @@ void TrossenMCAPBackend::video_stream_loop(VideoStream& stream) {
       stream.queue.pop_front();
     }
 
-    const utils::VideoEncoder::EncodedFrame packet = encode_video_frame(stream, job.img, job.depth);
+    utils::VideoEncoder::EncodedFrame packet = encode_video_frame(stream, job.img, job.depth);
     if (packet.data.empty()) continue;
 
-    std::scoped_lock lk(writer_mutex_);
-    if (!opened_) continue;
-    // Meta is written only for a frame that reached the file, so the nth meta message on a
-    // stream always describes the nth recorded frame.
-    if (log_video_frame(job.img, job.depth, packet, stream.encoder->codec(), job.channel)) {
-      write_camera_meta_record(job.img.id, job.img.ts, job.img.seq, job.img.device_frame_number);
+    bool logged = false;
+    {
+      std::scoped_lock lk(writer_mutex_);
+      if (!opened_) continue;
+      // Meta is written only for a frame that reached the file, so the nth meta message on a
+      // stream always describes the nth recorded frame.
+      logged = log_video_frame(job.img, job.depth, packet, stream.encoder->codec(), job.channel);
+      if (logged) {
+        write_camera_meta_record(job.img.id, job.img.ts, job.img.seq,
+                                 job.img.device_frame_number);
+      }
+    }
+    // Outside writer_mutex_, and only for frames the file holds; forward() never waits on the
+    // network. The forwarder outlives this thread: close() joins it before resetting forwarder_.
+    if (logged && !job.depth && forwarder_) {
+      forwarder_->forward(job.img.id, job.img.ts.realtime.to_ns(), std::move(packet));
     }
   }
 }

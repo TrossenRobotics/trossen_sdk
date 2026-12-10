@@ -6,9 +6,12 @@
 #ifndef TROSSEN_SDK__CONFIGURATION__TYPES__BACKENDS__TROSSEN_MCAP_BACKEND_CONFIG_HPP_
 #define TROSSEN_SDK__CONFIGURATION__TYPES__BACKENDS__TROSSEN_MCAP_BACKEND_CONFIG_HPP_
 
+#include <cstdint>
 #include <fstream>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "nlohmann/json.hpp"
 
@@ -41,6 +44,37 @@ inline constexpr int TROSSEN_MCAP_VIDEO_NOMINAL_FPS = 30;
 
 // Frames each camera stream may hold waiting to be encoded; one second at 30 fps
 inline constexpr int TROSSEN_MCAP_DEFAULT_VIDEO_QUEUE_FRAMES = 30;
+
+/// @brief Sends the encoded color video of some cameras to one TCP receiver while recording.
+struct VideoForwardConfig {
+  /// @brief TCP port the recorder listens on for the receiver.
+  uint16_t port{0};
+  /// @brief Camera stream ids to send, in the order the receiver lays them out.
+  std::vector<std::string> streams;
+
+  /// @brief Parse the `video_forward` block; refuses unknown keys, a missing port or no streams.
+  static VideoForwardConfig from_json(const nlohmann::json& j) {
+    for (const auto& [key, value] : j.items()) {
+      if (key != "port" && key != "streams") {
+        throw std::invalid_argument("trossen_mcap_backend 'video_forward': unknown key '" + key +
+                                    "'; valid keys are 'port' and 'streams'");
+      }
+    }
+    VideoForwardConfig c;
+    const int port = j.at("port").get<int>();
+    if (port < 1 || port > 65535) {
+      throw std::invalid_argument("trossen_mcap_backend 'video_forward': port " +
+                                  std::to_string(port) + " is out of range; use 1 to 65535");
+    }
+    c.port = static_cast<uint16_t>(port);
+    j.at("streams").get_to(c.streams);
+    if (c.streams.empty()) {
+      throw std::invalid_argument(
+        "trossen_mcap_backend 'video_forward': 'streams' is empty; list the camera ids to send");
+    }
+    return c;
+  }
+};
 
 struct TrossenMCAPBackendConfig : public BaseConfig {
   std::string root{trossen::io::backends::get_default_root_path().string()};
@@ -77,6 +111,9 @@ struct TrossenMCAPBackendConfig : public BaseConfig {
 
   /// The parsed contents of `kit_file`, written to every recording; null when `kit_file` is empty.
   nlohmann::json kit;
+
+  /// Live forwarding of encoded camera video; unset sends nothing.
+  std::optional<VideoForwardConfig> video_forward;
 
   /// True when camera frames should be stored as compressed video.
   bool records_video() const { return image_encoding == TROSSEN_MCAP_IMAGE_ENCODING_VIDEO; }
@@ -119,6 +156,9 @@ struct TrossenMCAPBackendConfig : public BaseConfig {
     if (j.contains("video_encoder")) j.at("video_encoder").get_to(c.video_encoder);
     if (j.contains("video_codec")) j.at("video_codec").get_to(c.video_codec);
     if (j.contains("video_queue_frames")) j.at("video_queue_frames").get_to(c.video_queue_frames);
+    if (j.contains("video_forward")) {
+      c.video_forward = VideoForwardConfig::from_json(j.at("video_forward"));
+    }
     if (j.contains("kit_file")) {
       std::string raw_kit;
       j.at("kit_file").get_to(raw_kit);
