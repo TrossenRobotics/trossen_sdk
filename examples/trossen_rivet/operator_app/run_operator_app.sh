@@ -9,6 +9,8 @@ if tmux has-session -t operator 2>/dev/null; then
   exit 1
 fi
 tmux has-session -t sdk_operator 2>/dev/null && { echo "Already running: tmux attach -t sdk_operator"; exit 0; }
+# XMODIFIERS=@im=none: with the IBus input method, the window taking focus opens GNOME's on-screen
+# keyboard over the bottom of the app. The app takes no typed input.
 tmux new-session -d -s sdk_operator -c "$PWD" \
-  "DISPLAY=:0 XAUTHORITY=\$HOME/.Xauthority python3 operator_app.py 2>&1 | tee -a operator_app.log"
+  "XMODIFIERS=@im=none DISPLAY=:0 XAUTHORITY=\$HOME/.Xauthority python3 operator_app.py 2>&1 | tee -a operator_app.log"
 echo "Started in tmux session 'sdk_operator'."
