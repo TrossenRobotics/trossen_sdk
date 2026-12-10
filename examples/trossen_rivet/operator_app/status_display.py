@@ -50,6 +50,12 @@ STATUS = re.compile(r"^\[status\] (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) (\w+)(.*
 FIELD = re.compile(r"(\w+)=(\d+)")
 SESSION_LOG = re.compile(r"[a-z0-9_]+_\d{8}_\d{4}\.log")  # not the _mem.csv / _tegrastats.log files
 
+BASE_FAULT = "The base faulted and its wheels lost power. Power cycle the Rivet, then start a new session."
+# The recorder clears a fault latched before the session and starts the base again, printing this
+# before each try. A try that fails prints "critical fault" again, so BASE_FAULT comes back, and the
+# last one leaves it on screen.
+BASE_FAULT_CLEARED = re.compile(r"clearing latched faults and retrying")
+
 # Known errors: (pattern, what the operator sees). The first match on a line wins. {cam} is the camera
 # the line names by serial, {arm} the arm or Glide the line names by address, {stream} the stream the
 # line names by id; a pattern with named groups gives that name in group "id". {episode} is group "ep",
@@ -72,8 +78,7 @@ PROBLEMS = [
     (re.compile(r"Failed to connect to the arm controller's TCP server at ([\d.]+)"),
      "Cannot reach the {arm}. Check its power switch and cable."),
     (re.compile(r"bumper pressed"), "The bumper was pressed, so the base stopped."),
-    (re.compile(r"critical fault"),
-     "The base faulted and its wheels lost power. Power cycle the Rivet, then start a new session."),
+    (re.compile(r"critical fault"), BASE_FAULT),
     (re.compile(r"is e-stopped|emergency.stop"), "The base stopped. Check that the E-stop is released."),
     (re.compile(r"lift is not homed"), "The lift is not ready. Power cycle the Rivet."),
     (re.compile(r"lift did not reach its staged position"), "The lift could not reach the middle. Check that nothing blocks it."),
@@ -201,6 +206,9 @@ class Session:
 
     def _note(self, line: str, when: datetime) -> None:
         """Add a problem if the line is a known error or any other failure."""
+        if BASE_FAULT_CLEARED.search(line):
+            self.problems = [p for p in self.problems if not p.endswith(BASE_FAULT)]
+            return
         text = None
         for pattern, message in PROBLEMS:
             if m := pattern.search(line):
