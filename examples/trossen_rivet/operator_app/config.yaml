@@ -11,6 +11,19 @@ practice_folder: ~/rivet_sdk_practice
 recorder: ~/rivet_sdk/trossen_sdk/build/examples/trossen_rivet
 robot_config: ~/rivet_sdk/trossen_sdk/examples/trossen_rivet/config_rivet01.json
 
+# Optional: send the recorder's camera video to a TV computer running live_view_receiver.py.
+# The SAFETY page then offers "TV camera view" (OFF, ALL, HEAD, WRISTS); OFF records exactly as without it.
+camera_view:
+  receiver: vr-demo-01           # the TV computer
+  receiver_port: 8091            # its page and layout port
+  forward_port: 8092             # the recorder's video_forward port on this robot
+  streams: [camera_main, camera_left, camera_right]
+
+# Optional: the SAFETY page then offers a handle buzz when a follower's wrist twists (OFF, ON), for
+# feeling a key that will not turn. ON adds a default "haptics" block to these Glide arms.
+haptics:
+  leaders: [glide_left, glide_right]
+
 # People shown on the "Who is recording?" page, in this order.
 people:
   - Jasmine

@@ -42,6 +42,21 @@ A camera that stops and comes back (no failures for 5 s, and frames arriving aga
 
 While an episode records, the LIVE page shows each stream's records per second from the recorder's `[rates]` lines: green near the rate the robot config asks for, yellow below 90% of it, red at 0, and `--` before the episode's first line. The expected rate is the camera's `fps`, or the producer's `poll_rate_hz` with the period rounded down to whole milliseconds (120 Hz shows as 125); the base IMU has none. The box stays hidden while the recorder prints no `[rates]` lines.
 
+## TV camera view
+
+With a `camera_view` block in `config.yaml`, the SAFETY page offers **TV camera view**: OFF, ALL, HEAD or WRISTS.
+OFF is selected when the app starts, and the session records exactly as without the block.
+Any other choice starts the recorder with `robot_config_session.json`: the robot config plus a `video_forward` block, written next to the app.
+The recorder then sends its encoded camera video to `forward_port`, and `scripts/live_view_receiver/live_view_receiver.py` on the TV computer (`receiver`) shows it.
+The app sends the layout to the receiver at the start, and the LIVE page has ALL, HEAD and WRISTS buttons to switch it during the session.
+A TV that does not answer shows a yellow message; the recording does not depend on it.
+
+## Handle buzz on wrist twist
+
+With a `haptics` block in `config.yaml` (`leaders`: the Glide arm ids), the SAFETY page offers **Handle buzz when the wrist twists**: OFF or ON.
+OFF is selected when the app starts.
+ON adds `"haptics": {}` to each listed Glide in `robot_config_session.json`, so the Glide handle pulses when its follower's wrist twists: from 0.5 N*m, faster and stronger up to 2.0 N*m.
+
 ## What `trossen_rivet` is given
 
 `session_run.sh` runs the robot config with these overrides:

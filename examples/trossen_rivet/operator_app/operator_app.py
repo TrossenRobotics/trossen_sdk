@@ -13,9 +13,11 @@ Pages, one decision each:
   2 TASK    pick the task (tasks in config.yaml) and PRACTICE (recorded, then deleted) or REAL DATA;
             the task list scrolls (drag it) when it is taller than the space on screen
   3 COUNT   how many episodes (episode_choices per task in config.yaml)
-  4 SAFETY  the robot will move: checklist, Glide buttons; YES, START
+  4 SAFETY  the robot will move: checklist, Glide buttons; TV camera view (OFF, ALL, HEAD, WRISTS) when
+            config.yaml has camera_view; handle buzz on wrist twist (OFF, ON) when it has haptics; YES, START
   LIVE      big status while a session runs; during a reset a SKIP RESET button starts the next episode;
-            while an episode records, the records per second of every camera, arm, Glide and base stream
+            while an episode records, the records per second of every camera, arm, Glide and base stream;
+            with the TV view on, buttons that switch the TV layout
 HOME and LIVE also show the session's known errors (camera, arm, bumper, ...) in plain words, and an
 episode the recorder failed as "EPISODE n FAILED".
 Finished real sessions move to the USB stick automatically (copy, byte check, delete from the robot).
@@ -53,6 +55,7 @@ import threading
 import time
 import tkinter as tk
 import traceback
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 
@@ -111,6 +114,12 @@ GLIDE_HELP = (
 
 
 CONFIG = HERE / "config.yaml"
+# TV camera view: None is off, otherwise the receiver layout to show (see live_view_receiver.py).
+VIEW_CHOICES = (None, "all", "head", "wrists")
+VIEW_LABELS = {None: "OFF", "all": "ALL", "head": "HEAD", "wrists": "WRISTS"}
+VIEW_KEYS = {"receiver": str, "receiver_port": int, "forward_port": int, "streams": list}
+# The robot config plus this session's TV view and handle haptics, written by start() when either is on.
+SESSION_ROBOT_CONFIG = HERE / "robot_config_session.json"
 TASK_KEYS = {"id": str, "name": str, "text": str, "episode_s": int, "reset_s": int,
              "episode_choices": list, "default_episodes": int}
 
@@ -158,6 +167,28 @@ def load_config() -> dict:
             raise ValueError(f"{where}: default_episodes {t['default_episodes']} is not in episode_choices")
         if t["episode_s"] <= 0 or t["reset_s"] < 0:
             raise ValueError(f"{where}: episode_s must be above 0 and reset_s 0 or more")
+    view = cfg.get("camera_view")
+    if view is not None:
+        where = "config.yaml: camera_view"
+        if not isinstance(view, dict):
+            raise ValueError(f"{where}: expected {', '.join(VIEW_KEYS)}")
+        unknown = sorted(set(view) - set(VIEW_KEYS))
+        if unknown:
+            raise ValueError(f"{where}: unknown key(s) {', '.join(unknown)}; valid keys: {', '.join(VIEW_KEYS)}")
+        for key, kind in VIEW_KEYS.items():
+            if not isinstance(view.get(key), kind) or isinstance(view.get(key), bool) or not view[key]:
+                raise ValueError(f"{where}: {key!r} is missing or not a {kind.__name__}")
+        if not all(0 < view[k] < 65536 for k in ("receiver_port", "forward_port")):
+            raise ValueError(f"{where}: receiver_port and forward_port must be port numbers, e.g. 8091 and 8092")
+        if not all(isinstance(c, str) for c in view["streams"]):
+            raise ValueError(f"{where}: streams must list camera ids, e.g. [camera_main, camera_left]")
+    haptics = cfg.get("haptics")
+    if haptics is not None:
+        leaders = haptics.get("leaders") if isinstance(haptics, dict) else None
+        if set(haptics if isinstance(haptics, dict) else ()) != {"leaders"} or not isinstance(leaders, list) \
+                or not leaders or not all(isinstance(a, str) for a in leaders):
+            raise ValueError("config.yaml: haptics must be {leaders: [<Glide arm ids>]}, "
+                             "e.g. {leaders: [glide_left, glide_right]}")
     return cfg
 
 
@@ -397,6 +428,9 @@ class OperatorApp:
         self.task: dict | None = None
         self.practice = False
         self.episodes: int | None = None
+        self.view_layout: str | None = None  # TV camera view for the next session; off when the app starts
+        self.session_view = False  # the running session sends video to the TV
+        self.haptics_on = False  # handle haptics for the next session; off when the app starts
 
         self.session: Session | None = None
         self.started_mono = time.monotonic()
@@ -661,8 +695,22 @@ class OperatorApp:
                   "3.  Nothing is above or below the arms\n     (the lift moves to the middle).\n\n" + GLIDE_HELP)
         tk.Label(self.body, text=checks, font=self.f_text, bg=BG, fg="white", justify="left").pack(
             anchor="w", padx=20, pady=16)
+        if "camera_view" in self.cfg:
+            tk.Label(self.body, text="TV camera view", font=self.f_bold, bg=BG, fg="white").pack(
+                anchor="w", padx=20)
+            self.choice_grid(VIEW_CHOICES, self.view_layout,
+                             lambda v: (setattr(self, "view_layout", v), self.show("safety")), cols=4,
+                             label=lambda v: VIEW_LABELS[v])
+        if "haptics" in self.cfg:
+            tk.Label(self.body, text="Handle buzz when the wrist twists", font=self.f_bold, bg=BG,
+                     fg="white").pack(anchor="w", padx=20)
+            self.choice_grid([False, True], self.haptics_on,
+                             lambda on: (setattr(self, "haptics_on", on), self.show("safety")), cols=2,
+                             label=lambda on: "ON" if on else "OFF")
         summary = (f"{self.operator}  |  {self.task['name']}  |  {self.episodes} episode(s)  |  "
-                   + ("PRACTICE" if self.practice else "REAL DATA") + "  |  SDK recorder")
+                   + ("PRACTICE" if self.practice else "REAL DATA") + "  |  SDK recorder"
+                   + (f"  |  TV: {VIEW_LABELS[self.view_layout]}" if "camera_view" in self.cfg else "")
+                   + (f"  |  BUZZ: {'ON' if self.haptics_on else 'OFF'}" if "haptics" in self.cfg else ""))
         tk.Label(self.body, text=summary, font=self.f_bold, bg=BG, fg="#9fd0ff", wraplength=self.w - 40,
                  justify="left").pack(anchor="w", padx=20)
         self.nav("count", self.start, next_text="YES, START", next_ok=self.can_start()[0])
@@ -677,6 +725,8 @@ class OperatorApp:
         self.rate_names: list[str] = []  # the streams in rates_box now, in order
         self.rate_values: list[tk.Label] = []
         self.rates_shown = False
+        if self.session_view:
+            self.view_row()
 
     def refresh_live_box(self) -> None:
         if self.state == self.live_state:
@@ -762,6 +812,59 @@ class OperatorApp:
             self.p_err.pack(after=self.panel, fill="x", padx=20, pady=(10, 0))
 
     # ---------- actions ----------
+    def view_row(self) -> None:
+        """LIVE page buttons that switch the TV layout while the session sends video to it."""
+        row = tk.Frame(self.body, bg=BG)
+        row.pack(side="bottom", fill="x", padx=20, pady=(0, 12))
+        tk.Label(row, text="TV:", font=self.f_bold, bg=BG, fg="white").pack(side="left", padx=(0, 8))
+        for layout in VIEW_CHOICES[1:]:
+            on = layout == self.view_layout
+            # The touch pointer stays on the last tapped button, so its hover colors must show the choice too.
+            tk.Button(row, text=VIEW_LABELS[layout], font=self.f_bold, bg=BLUE if on else LIGHT,
+                      fg="white" if on else "black", activebackground=BLUE if on else "#e0e0e0",
+                      activeforeground="white" if on else "black", relief="flat", bd=0, pady=10,
+                      command=lambda v=layout: self.pick_view_layout(v)).pack(side="left", expand=True,
+                                                                              fill="x", padx=4)
+
+    def pick_view_layout(self, layout: str) -> None:
+        self.view_layout = layout
+        self.send_view_layout()
+        self.show("live")
+
+    def send_view_layout(self) -> None:
+        """Tell the TV computer which layout to show. A TV that does not answer is reported; the
+        recording does not depend on it."""
+        view, layout = self.cfg.get("camera_view"), self.view_layout
+        if not view or not layout or self.dry:
+            return
+        url = f"http://{view['receiver']}:{view['receiver_port']}/layout?name={layout}"
+
+        def run() -> None:
+            try:
+                urllib.request.urlopen(urllib.request.Request(url, method="POST"), timeout=3).close()
+            except OSError as e:
+                text = f"TV {view['receiver']} did not answer ({e}). The recording is not affected."
+                self.root.after(0, lambda: setattr(self, "message", (text, "#ffd24d")))
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def session_robot_config(self, view: bool, haptics: bool) -> str:
+        """Write the robot config with this session's video_forward block (view) and a default haptics
+        block on each haptics leader (haptics) added; returns its path."""
+        cfg = json.loads(Path(self.cfg["robot_config"]).read_text())
+        if view:
+            v = self.cfg["camera_view"]
+            cfg["backend"]["video_forward"] = {"port": v["forward_port"], "streams": v["streams"]}
+        if haptics:
+            arms = cfg["hardware"]["arms"]
+            for leader in self.cfg["haptics"]["leaders"]:
+                if leader not in arms:
+                    raise ValueError(f"haptics leader {leader!r} is not an arm in the robot config "
+                                     f"({', '.join(arms)}); fix haptics.leaders in config.yaml")
+                arms[leader]["haptics"] = {}
+        SESSION_ROBOT_CONFIG.write_text(json.dumps(cfg, indent=2) + "\n")
+        return str(SESSION_ROBOT_CONFIG)
+
     def read_config(self) -> dict:
         cfg = load_config()
         if self.dry:
@@ -805,11 +908,23 @@ class OperatorApp:
             self.show("home")
             return
         t = self.task
+        robot_config = self.cfg["robot_config"]
+        self.session_view = bool(self.view_layout) and "camera_view" in self.cfg
+        haptics = self.haptics_on and "haptics" in self.cfg
+        if (self.session_view or haptics) and not self.dry:
+            try:
+                robot_config = self.session_robot_config(view=self.session_view, haptics=haptics)
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                self.message = (f"Could not set up the TV view or haptics, call support:\n{e}", "#ff8080")
+                self.show("home")
+                return
         env = dict(os.environ, NUM=str(self.episodes), EP_S=str(t["episode_s"]), RESET_S=str(t["reset_s"]),
                    TASK=t["text"], PREFIX=f"rivet_{t['id']}", OPERATOR=self.operator or "",
                    PRACTICE="1" if self.practice else "0", PARENT=self.cfg["collection_folder"],
                    PRACTICE_DIR=self.cfg["practice_folder"], RECORDER=self.cfg["recorder"],
-                   ROBOT_CONFIG=self.cfg["robot_config"])
+                   ROBOT_CONFIG=robot_config)
+        if self.session_view:
+            self.send_view_layout()
         self.starting = True
         self.last_session_practice = self.practice
         self.message = ("", "white")
