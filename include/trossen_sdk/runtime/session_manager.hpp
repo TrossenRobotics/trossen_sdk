@@ -150,7 +150,8 @@ public:
    * @brief Start a new episode
    *
    * @return true on success, false if max_episodes reached, setup fails, or a push
-   *         producer was abandoned at the end of an earlier episode
+   *         producer was abandoned at the end of an earlier episode. When setup fails
+   *         after the output file was created, that file is deleted.
    *
    * - Creates the episode's backend output file (e.g. a UUIDv7 <id>.mcap file)
    * - Instantiates Backend + Sink

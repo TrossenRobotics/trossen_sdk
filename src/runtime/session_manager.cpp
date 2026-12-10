@@ -440,12 +440,19 @@ bool SessionManager::start_episode() {
     }
   }
 
-  // Helper to tear down push producers, sink, and backend on early abort
+  // Helper to tear down push producers, sink, and backend on early abort. The file
+  // the backend opened already holds the push producers' first records (cameras, IMU),
+  // so it is deleted: an episode that never started is not saved into the dataset.
   auto cleanup_and_abort = [&]() -> bool {
     stop_push_producers_();
     current_sink_->stop();
     current_sink_.reset();
+    current_backend_->discard_episode();
     current_backend_.reset();
+    {
+      std::lock_guard<std::mutex> path_lock(episode_mutex_);
+      current_episode_path_.clear();
+    }
     return false;
   };
 
