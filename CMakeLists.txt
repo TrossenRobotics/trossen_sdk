@@ -62,6 +62,7 @@ add_library(trossen_sdk SHARED
   src/hw/glide/glide_session_control_component.cpp
   src/hw/vacuum/lcus_vacuum_component.cpp
   src/hw/vacuum/vacuum_producer.cpp
+  src/hw/teleop/contact_haptics.cpp
   src/hw/teleop/teleop_controller.cpp
   src/hw/teleop/teleop_command_producer.cpp
   src/hw/host/host_health_producer.cpp

@@ -14,6 +14,13 @@
 
 namespace trossen::hw::teleop {
 
+namespace {
+
+/// Interval between contact haptics updates: 100 Hz.
+constexpr std::chrono::milliseconds kHapticPeriod{10};
+
+}  // namespace
+
 TeleopController::TeleopController(
     std::shared_ptr<TeleopCapable> leader,
     std::shared_ptr<TeleopCapable> follower,
@@ -159,9 +166,12 @@ void TeleopController::control_loop() {
   // An uncaught exception would invoke std::terminate (thread functions are
   // implicitly noexcept at the boundary). Catch and log so that
   // prepare_teleop() can observe the mirror as stopped.
+  const bool haptics = follower_io_ && leader_io_->renders_contact_haptics();
+  auto next_haptic = std::chrono::steady_clock::now();
   try {
     while (running_) {
-      auto deadline = std::chrono::steady_clock::now() + period;
+      const auto now = std::chrono::steady_clock::now();
+      auto deadline = now + period;
 
       auto cmd = leader_io_->read();
       if (follower_io_) {
@@ -178,6 +188,16 @@ void TeleopController::control_loop() {
         }
       }
 
+      // Contact haptics at kHapticPeriod: fast enough for the fastest pulse, a fraction of
+      // the mirror rate so the extra driver reads stay small.
+      if (haptics && now >= next_haptic) {
+        next_haptic = now + kHapticPeriod;
+        if (const auto effort = follower_io_->read_contact_effort()) {
+          leader_io_->apply_contact_haptics(
+            *effort, std::chrono::duration<double>(now.time_since_epoch()).count());
+        }
+      }
+
       std::this_thread::sleep_until(deadline);
     }
   } catch (const std::exception& e) {
@@ -186,6 +206,16 @@ void TeleopController::control_loop() {
   } catch (...) {
     std::cerr << "  [teleop] mirror loop terminated with unknown error\n";
     running_.store(false);
+  }
+
+  // The handle's motor keeps its last duty until told otherwise, so it is switched off on
+  // every way out of the loop: pause, stop, or an error above.
+  if (haptics) {
+    try {
+      leader_io_->clear_contact_haptics();
+    } catch (const std::exception& e) {
+      std::cerr << "  [teleop] could not stop the handle vibration: " << e.what() << '\n';
+    }
   }
 }
 

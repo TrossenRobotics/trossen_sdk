@@ -169,6 +169,16 @@ private:
   /// gripper_force_feedback_ is set.
   void apply_gripper_feedback(float follower_gripper_effort);
 
+  /// Follower role: wrist-roll external torque from the driver, or nullopt without a driver.
+  std::optional<teleop::ContactEffort> read_contact_effort();
+
+  /// Leader role: set this handle's vibration from the follower's contact effort. No-op
+  /// without a "haptics" config block.
+  void apply_contact_haptics(const teleop::ContactEffort& effort, double now_s);
+
+  /// Leader role: switch the vibration off and restart the pulse timing.
+  void clear_contact_haptics();
+
   std::vector<float> read_cartesian();
   void               write_cartesian(const std::vector<float>& cmd);
 
@@ -212,6 +222,14 @@ private:
     void apply_gripper_feedback(float follower_gripper_effort) override {
       self->apply_gripper_feedback(follower_gripper_effort);
     }
+    bool renders_contact_haptics() const override { return self->haptics_.has_value(); }
+    std::optional<teleop::ContactEffort> read_contact_effort() override {
+      return self->read_contact_effort();
+    }
+    void apply_contact_haptics(const teleop::ContactEffort& effort, double now_s) override {
+      self->apply_contact_haptics(effort, now_s);
+    }
+    void clear_contact_haptics() override { self->clear_contact_haptics(); }
   };
 
   struct CartView : teleop::CartesianSpaceTeleop {
@@ -257,6 +275,11 @@ private:
   float gripper_feedback_leader_max_{27.0f};
   float gripper_feedback_follower_max_{87.5f};
   float gripper_feedback_offset_{8.0f};
+
+  /// Leader-only contact haptics, set when the config has a "haptics" block, and the
+  /// vibration last sent to the handle (0 to 1).
+  std::optional<teleop::ContactHapticRenderer> haptics_;
+  float haptic_vibration_{0.0f};
 
   /// Leader-side teleop gripper scaling (see ArmConfig::gripper_input_max). 0 = off.
   float gripper_input_max_{0.0f};

@@ -8,10 +8,13 @@
 
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "nlohmann/json.hpp"
+
+#include "trossen_sdk/hw/teleop/contact_haptics.hpp"
 
 namespace trossen::configuration {
 
@@ -35,6 +38,10 @@ namespace trossen::configuration {
  *   "gripper_feedback_leader_max":   27.0,
  *   "gripper_feedback_follower_max": 87.5,
  *   "gripper_feedback_offset":        8.0,
+ *
+ *   // Glide leader contact haptics, optional, off when absent (keys and defaults:
+ *   // trossen::hw::teleop::ContactHapticsConfig)
+ *   "haptics": {"twist_deadband_nm": 0.5, "twist_max_nm": 2.0},
  *
  *   // Command smoothing — optional, all default off / to the values below
  *   "smoothing_enabled": true,
@@ -133,6 +140,10 @@ struct ArmConfig {
   /// writes the command catches up over several writes instead of jumping. A writer slower
   /// than about 333 Hz is therefore slowed down; leave this off for policy playback.
   float max_command_velocity_rad_s{0.0f};
+
+  /// @brief Glide leader only: contact haptics on the handle's vibration motor, from the
+  /// follower's wrist twist. Off when absent.
+  std::optional<trossen::hw::teleop::ContactHapticsConfig> haptics;
 
   /// @brief Opt-in one-Euro adaptive low-pass on the positions written by
   /// write_joint(). Off by default: it adds lag, and every arm commanded from a
@@ -278,6 +289,9 @@ struct ArmConfig {
     if (j.contains("max_command_velocity_rad_s")) {
       j.at("max_command_velocity_rad_s").get_to(c.max_command_velocity_rad_s);
     }
+    if (j.contains("haptics")) {
+      c.haptics = j.at("haptics").get<trossen::hw::teleop::ContactHapticsConfig>();
+    }
     if (j.contains("gripper_feedback_offset")) {
       j.at("gripper_feedback_offset").get_to(c.gripper_feedback_offset);
     }
@@ -342,6 +356,9 @@ struct ArmConfig {
     // Emit the command velocity limit only when set.
     if (max_command_velocity_rad_s > 0.0f) {
       j["max_command_velocity_rad_s"] = max_command_velocity_rad_s;
+    }
+    if (haptics) {
+      j["haptics"] = *haptics;
     }
     // Emit staging only when configured. TrossenArmComponent::configure()
     // rejects a present-but-wrong-length staged_position, so an empty array

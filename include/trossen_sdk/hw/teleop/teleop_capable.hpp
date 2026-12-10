@@ -61,6 +61,7 @@
 #include <vector>
 
 #include "trossen_sdk/hw/hardware_component.hpp"
+#include "trossen_sdk/hw/teleop/contact_haptics.hpp"
 
 namespace trossen::hw::teleop {
 
@@ -120,6 +121,27 @@ public:
   virtual void apply_gripper_feedback(float follower_gripper_effort) {
     (void)follower_gripper_effort;
   }
+
+  // ── Optional contact haptics channel (follower → leader) ────────────────
+  //
+  // The follower reports its contact effort (wrist twist); the leader turns it into
+  // vibration so the operator feels contact. Both ends are no-ops by default.
+
+  /// Leader role: true if this hardware renders contact haptics.
+  virtual bool renders_contact_haptics() const { return false; }
+
+  /// Follower role: this hardware's raw contact effort, or nullopt if it cannot report one.
+  virtual std::optional<ContactEffort> read_contact_effort() { return std::nullopt; }
+
+  /// Leader role: render the follower's raw contact effort. @p now_s is monotonic seconds.
+  virtual void apply_contact_haptics(const ContactEffort& effort, double now_s) {
+    (void)effort;
+    (void)now_s;
+  }
+
+  /// Leader role: stop any vibration and restart the pulse timing. Called when the teleop
+  /// loop stops, whatever the reason.
+  virtual void clear_contact_haptics() {}
 };
 
 /**

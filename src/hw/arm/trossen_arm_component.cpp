@@ -231,6 +231,27 @@ void TrossenArmComponent::configure(const nlohmann::json& config) {
       "TrossenArmComponent: 'gripper_force_feedback' needs a passive leader "
       "('actuated': false)");
   }
+
+  // ── Contact haptics ──────────────────────────────────────────────────────
+  // Leader-only: the follower's wrist twist drives this handle's vibration motor. Off unless a
+  // "haptics" block is given.
+  haptics_.reset();
+  if (config.contains("haptics")) {
+    if (actuated_) {
+      throw std::invalid_argument(
+        "TrossenArmComponent '" + get_identifier() + "': 'haptics' needs a Glide leader "
+        "('actuated': false); remove the block from this arm");
+    }
+    teleop::ContactHapticsConfig haptics_cfg;
+    try {
+      config.at("haptics").get_to(haptics_cfg);
+    } catch (const std::invalid_argument& e) {
+      throw std::invalid_argument(
+        "TrossenArmComponent '" + get_identifier() + "': " + e.what());
+    }
+    haptics_cfg.validate(get_identifier());
+    haptics_.emplace(haptics_cfg);
+  }
   {
     auto parse_curve = [&](const char* key, float& dst) {
       if (!config.contains(key)) return;
@@ -520,6 +541,38 @@ void TrossenArmComponent::clamp_command(std::vector<double>& pos) const {
       pos[j] = std::min(pos[j], static_cast<double>(command_position_max_[j]));
     }
   }
+}
+
+std::optional<teleop::ContactEffort> TrossenArmComponent::read_contact_effort() {
+  if (!driver_) return std::nullopt;
+  const auto& out = driver_->get_robot_output();
+  // The twist is the last arm joint's (wrist roll) external effort, ahead of the gripper in
+  // joint.all.
+  const auto& efforts = out.joint.all.external_efforts;
+  const size_t n_arm = efforts.size() - (has_gripper_ ? 1 : 0);
+  if (n_arm == 0) return std::nullopt;
+  teleop::ContactEffort effort;
+  effort.twist_nm = static_cast<float>(efforts[n_arm - 1]);
+  return effort;
+}
+
+void TrossenArmComponent::apply_contact_haptics(const teleop::ContactEffort& effort,
+                                                double now_s) {
+  if (!driver_ || !haptics_) return;
+  const float vibration = haptics_->update(effort, now_s);
+  // The handle keeps its last vibration, so only a change is sent.
+  if (vibration == haptic_vibration_) return;
+  trossen_arm::GlideHandleIOCommand command;
+  command.vibration = vibration;
+  driver_->set_glide_handle_io_command(command);
+  haptic_vibration_ = vibration;
+}
+
+void TrossenArmComponent::clear_contact_haptics() {
+  if (!haptics_) return;
+  haptics_->reset();
+  if (driver_) driver_->set_glide_handle_io_command(trossen_arm::GlideHandleIOCommand{});
+  haptic_vibration_ = 0.0f;
 }
 
 std::optional<float> TrossenArmComponent::read_gripper_effort() {
