@@ -11,15 +11,15 @@ practice_folder: ~/rivet_sdk_practice
 recorder: ~/rivet_sdk/trossen_sdk/build/examples/trossen_rivet
 robot_config: ~/rivet_sdk/trossen_sdk/examples/trossen_rivet/config_rivet01.json
 
-# Optional: send the recorder's camera video to a TV computer running live_view_receiver.py.
+# Optional: send the recorder camera video to a TV computer running live_view_receiver.py.
 # The SAFETY page then offers "TV camera view" (OFF, ALL, HEAD, WRISTS); OFF records exactly as without it.
 camera_view:
   receiver: vr-demo-01           # the TV computer
   receiver_port: 8091            # its page and layout port
-  forward_port: 8092             # the recorder's video_forward port on this robot
+  forward_port: 8092             # the recorder video_forward port on this robot
   streams: [camera_main, camera_left, camera_right]
 
-# Optional: the SAFETY page then offers a handle buzz when a follower's wrist twists (OFF, ON), for
+# Optional: the SAFETY page then offers a handle buzz when a follower wrist twists (OFF, ON), for
 # feeling a key that will not turn. ON adds a default "haptics" block to these Glide arms.
 haptics:
   leaders: [glide_left, glide_right]
@@ -37,6 +37,10 @@ people:
   - Luke
   - Justin
   - Adrian
+  - Mya
+  - Hal
+  - James
+  - Madelyn
 
 # Tasks shown on the "Which task?" page, in this order.
 #   id                lowercase letters, digits and _; becomes part of the dataset name (rivet_<id>_<person>_<time>)
@@ -79,6 +83,62 @@ tasks:
     name: Card in envelope
     text: Put the blue card in the envelope and seal it.
     episode_s: 1200
+    reset_s: 120
+    episode_choices: [1, 2, 3, 4, 5, 6]
+    default_episodes: 6
+  - id: lockout_lock_cage
+    name: Lockout lock + open cage
+    text: Unlock the lockout tagout lock with the key, remove the lock, and open the cage.
+    episode_s: 300
+    reset_s: 60
+    episode_choices: [1, 2, 3, 4, 5, 6]
+    default_episodes: 6
+  - id: duffel_zip
+    name: Zip + unzip duffel bag
+    text: Zip the duffel bag closed, then unzip it fully.
+    episode_s: 300
+    reset_s: 60
+    episode_choices: [1, 2, 3, 4, 5, 6]
+    default_episodes: 6
+  - id: lamp_plug_switch
+    name: Plug in lamp + switch on
+    text: Plug the lamp into the wall socket, then turn on its switch.
+    episode_s: 1200
+    reset_s: 60
+    episode_choices: [1, 2, 3, 4, 5, 6]
+    default_episodes: 2
+  - id: ethernet_to_switch
+    name: Ethernet cable into switch
+    text: Plug the Ethernet cable into a port on the network switch.
+    episode_s: 300
+    reset_s: 40
+    episode_choices: [1, 2, 3, 4, 5, 6]
+    default_episodes: 6
+  - id: pin_paper_corkboard
+    name: Pin paper on cork board
+    text: Pick up the paper and a push pin, and pin the paper onto the cork board.
+    episode_s: 300
+    reset_s: 60
+    episode_choices: [1, 2, 3, 4, 5, 6]
+    default_episodes: 6
+  - id: lock_and_key
+    name: Lock and key
+    text: Pick up the key, insert it into the lock, and turn it to open the lock.
+    episode_s: 600
+    reset_s: 60
+    episode_choices: [1, 2, 3, 4, 5, 6]
+    default_episodes: 6
+  - id: airpods_in_case
+    name: AirPods into case
+    text: Pick up the AirPods and put them into their charging case.
+    episode_s: 300
+    reset_s: 60
+    episode_choices: [1, 2, 3, 4, 5, 6]
+    default_episodes: 6
+  - id: duffel_pack
+    name: Pack duffel bag
+    text: Pack the items into the duffel bag.
+    episode_s: 420
     reset_s: 120
     episode_choices: [1, 2, 3, 4, 5, 6]
     default_episodes: 6
