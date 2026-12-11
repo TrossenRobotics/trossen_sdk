@@ -76,3 +76,16 @@ $ tmux attach -t sdk_session         # the recorder's output during a session
 ```
 
 Session logs are in `<collection_folder>/logs/`; the recorder also writes `session_<UTC>.log` and one `.log` per episode inside the session folder.
+
+## Haptics tuning (TUNE HAPTICS)
+
+HOME has TUNE HAPTICS when config.yaml has a `haptics` block. It runs a practice session (nothing recorded is kept) with the recorder's live tuning on (`trossen_rivet --haptics-live`), for one task at a time:
+
+- WRIST BUZZ tunes when the handle buzzes as the follower's wrist twists; GRIPPER PUSH tunes how the trigger pushes back as the follower grips.
+- QUIET 10 s: move freely touching nothing; the start threshold goes just above the noise measured.
+- MARK START + HARDEST: do the task and press the MARK button (`haptics.marks`) where the feel should start, then where it should be strongest.
+- FIND LIMIT (gripper): hold the object and squeeze and release; the push rises 1 N a second until the trigger chatters, and the strength limit is set to half that.
+- START, FULL, STRENGTH and DAMPING buttons adjust by hand; every change reaches the robot within about 0.2 s.
+- SAVE FOR TASK stores the task's profile in `~/.config/rivet_operator_app/haptic_profiles.json`. A real session of that task with haptics ON uses it.
+
+The recorder stops the gripper push by itself when the trigger chatters (keeps only the hold-open force until the next episode) and refuses more than 40 N of trigger effort.

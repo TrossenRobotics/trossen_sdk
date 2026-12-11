@@ -142,6 +142,10 @@ public:
   /// Leader role: stop any vibration and restart the pulse timing. Called when the teleop
   /// loop stops, whatever the reason.
   virtual void clear_contact_haptics() {}
+
+  /// Leader role: take haptics values posted from another thread since the previous call.
+  /// Called by the teleop loop at the top of every tick.
+  virtual void sync_feedback_config() {}
 };
 
 /**

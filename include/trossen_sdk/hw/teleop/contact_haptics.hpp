@@ -74,6 +74,12 @@ public:
   /// Restart the pulse timing; the next update() returns 0.
   void reset();
 
+  /// Take new values; the pulse timing carries on.
+  void set_config(const ContactHapticsConfig& config) { cfg_ = config; }
+
+  /// The values in use.
+  const ContactHapticsConfig& config() const { return cfg_; }
+
 private:
   ContactHapticsConfig cfg_;
   double last_s_{0.0};

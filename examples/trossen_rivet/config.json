@@ -7,20 +7,14 @@
         "model": "glide_left",
         "end_effector": "wxai_v0_leader",
         "actuated": false,
-        "gripper_force_feedback": true,
-        "gripper_feedback_leader_max": 20.0,
-        "gripper_feedback_follower_max": 100.0,
-        "gripper_feedback_offset": 6.5
+        "gripper_feedback": {"leader_max_n": 20.0, "follower_max_n": 100.0, "offset_n": 6.5}
       },
       "glide_right": {
         "ip_address": "10.42.0.2",
         "model": "glide_right",
         "end_effector": "wxai_v0_leader",
         "actuated": false,
-        "gripper_force_feedback": true,
-        "gripper_feedback_leader_max": 20.0,
-        "gripper_feedback_follower_max": 100.0,
-        "gripper_feedback_offset": 6.5
+        "gripper_feedback": {"leader_max_n": 20.0, "follower_max_n": 100.0, "offset_n": 6.5}
       },
       "follower_left": {
         "ip_address": "192.168.1.15",

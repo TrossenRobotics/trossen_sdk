@@ -9,12 +9,14 @@
 #include <cmath>
 #include <limits>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "nlohmann/json.hpp"
 
 #include "trossen_sdk/hw/teleop/contact_haptics.hpp"
+#include "trossen_sdk/hw/teleop/gripper_feedback.hpp"
 
 namespace trossen::configuration {
 
@@ -33,11 +35,9 @@ namespace trossen::configuration {
  *   "max_command_velocity_rad_s": 6.0,                    // optional, default 0.0 (off)
  *   "actuated": false,                                    // optional, default true
  *
- *   // Leader gripper force feedback — optional, off by default
- *   "gripper_force_feedback": true,
- *   "gripper_feedback_leader_max":   27.0,
- *   "gripper_feedback_follower_max": 87.5,
- *   "gripper_feedback_offset":        8.0,
+ *   // Passive leader gripper force feedback, optional, off when absent (keys and defaults:
+ *   // trossen::hw::teleop::GripperFeedbackConfig)
+ *   "gripper_feedback": {"leader_max_n": 27.0, "follower_max_n": 87.5, "offset_n": 8.0},
  *
  *   // Glide leader contact haptics, optional, off when absent (keys and defaults:
  *   // trossen::hw::teleop::ContactHapticsConfig)
@@ -104,26 +104,9 @@ struct ArmConfig {
   /// commanded, so teleop staging / mode setup / rest moves are skipped.
   bool actuated{true};
 
-  /// @brief Leader-only: render gripper force feedback. When true, the teleop
-  /// loop reflects the FOLLOWER's measured gripper effort back onto this
-  /// gripper, so the operator feels the grasp. Requires a passive leader
-  /// (`actuated: false`): only that arm puts its gripper in effort mode, and the
-  /// component rejects the option on an actuated arm. The follower gripper stays
-  /// plain position passthrough.
-  bool gripper_force_feedback{false};
-
-  /// @brief Cubic feedback constants (N), from the bilateral reference:
-  /// leader effort at full grip, the follower effort treated as full grip (the
-  /// normalizer), and a baseline opening offset that keeps the leader gripper
-  /// open when nothing is grasped.
-  ///
-  /// leader = leader_max·norm³ + offset, where
-  /// norm = clamp(|follower_effort| / follower_max, 0, 1). Cubic rather than
-  /// linear so light contact stays light and resistance builds sharply only
-  /// near a firm grip.
-  float gripper_feedback_leader_max{27.0f};
-  float gripper_feedback_follower_max{87.5f};
-  float gripper_feedback_offset{8.0f};
+  /// @brief Passive leader only: the follower's measured grip effort pushes back on this
+  /// gripper, so the operator feels the grasp. Off when absent.
+  std::optional<trossen::hw::teleop::GripperFeedbackConfig> gripper_feedback;
 
   /// @brief Leader-side gripper scaling for teleop (0 = off). The leader's gripper reading
   /// is mapped linearly from 0..gripper_input_max onto 0..gripper_output_max and clamped to
@@ -275,14 +258,17 @@ struct ArmConfig {
       j.at("write_moving_time_s").get_to(c.write_moving_time_s);
     }
     if (j.contains("actuated")) j.at("actuated").get_to(c.actuated);
-    if (j.contains("gripper_force_feedback")) {
-      j.at("gripper_force_feedback").get_to(c.gripper_force_feedback);
+    for (const char* old_key : {"gripper_force_feedback", "gripper_feedback_leader_max",
+                                "gripper_feedback_follower_max", "gripper_feedback_offset"}) {
+      if (j.contains(old_key)) {
+        throw std::invalid_argument(
+          std::string("arm config: '") + old_key + "' is replaced by the \"gripper_feedback\" "
+          "block (leader_max_n, follower_max_n, offset_n, ...); remove it");
+      }
     }
-    if (j.contains("gripper_feedback_leader_max")) {
-      j.at("gripper_feedback_leader_max").get_to(c.gripper_feedback_leader_max);
-    }
-    if (j.contains("gripper_feedback_follower_max")) {
-      j.at("gripper_feedback_follower_max").get_to(c.gripper_feedback_follower_max);
+    if (j.contains("gripper_feedback")) {
+      c.gripper_feedback =
+        j.at("gripper_feedback").get<trossen::hw::teleop::GripperFeedbackConfig>();
     }
     if (j.contains("gripper_input_max")) j.at("gripper_input_max").get_to(c.gripper_input_max);
     if (j.contains("gripper_output_max")) j.at("gripper_output_max").get_to(c.gripper_output_max);
@@ -291,9 +277,6 @@ struct ArmConfig {
     }
     if (j.contains("haptics")) {
       c.haptics = j.at("haptics").get<trossen::hw::teleop::ContactHapticsConfig>();
-    }
-    if (j.contains("gripper_feedback_offset")) {
-      j.at("gripper_feedback_offset").get_to(c.gripper_feedback_offset);
     }
     if (j.contains("smoothing_enabled")) {
       j.at("smoothing_enabled").get_to(c.smoothing_enabled);
@@ -339,14 +322,8 @@ struct ArmConfig {
       {"actuated", actuated}
     };
     // Emit the remap only when set, to keep ordinary arm configs clean.
-    // Emit the feedback curve only when the feature is on: the constants are
-    // meaningless while it is off, and emitting them would put four keys into
-    // every ordinary arm's config.
-    if (gripper_force_feedback) {
-      j["gripper_force_feedback"] = gripper_force_feedback;
-      j["gripper_feedback_leader_max"] = gripper_feedback_leader_max;
-      j["gripper_feedback_follower_max"] = gripper_feedback_follower_max;
-      j["gripper_feedback_offset"] = gripper_feedback_offset;
+    if (gripper_feedback) {
+      j["gripper_feedback"] = *gripper_feedback;
     }
     // Emit the teleop gripper scaling only when set.
     if (gripper_output_max > 0.0f) {

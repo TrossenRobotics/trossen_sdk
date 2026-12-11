@@ -96,6 +96,13 @@ CAMERA_FAILURE = re.compile(r"Failed to open ZED camera|\[ZedPushProducer\] grab
 CAMERA_HEALTH = re.compile(r"\[ZedPushProducer\] FPS health:")
 EPISODE_FAILED = re.compile(r"\[session\] episode (\d+) FAILED: ")
 RATES = re.compile(r"\[rates\](.*)")
+# trossen_rivet --haptics-live: "[haptics] <arm> twist=.. grip=.. trig_vel=.. trig_n=.. osc=0|1 marks=<n>",
+# "[haptics] applied seq=<n>" and "[haptics] reload failed seq=<n>: <why>".
+HAPTICS_READOUT = re.compile(r"^\[haptics\] (\w+) (twist=.*)$")
+HAPTICS_FIELD = re.compile(r"(\w+)=(-?[\d.]+)")
+HAPTICS_APPLIED = re.compile(r"^\[haptics\] applied seq=(\d+)")
+HAPTICS_FAILED = re.compile(r"^\[haptics\] reload failed seq=\S+: (.*)$")
+HAPTICS_HISTORY = 600  # readout lines kept per arm: 60 s
 RATE = re.compile(r"([\w.-]+)=([\d.]+)")
 CAMERA_ZERO_LINES = 3  # a camera stream at 0 in this many rate lines in a row counts as a camera failure
 RATES_STALE_S = 3  # rates read longer ago than this show as unknown
@@ -204,6 +211,13 @@ class Session:
         self.rates_seen = False  # the recorder printed a rates line in this session
         self.zero_lines: dict[str, int] = {}  # rate lines in a row with the camera stream at 0
         self.last_seen: datetime | None = None
+        # Haptics tuning readout, per arm: the newest HAPTICS_HISTORY lines as dicts of floats, oldest first.
+        self.haptics: dict[str, list[dict[str, float]]] = {}
+        self.haptics_mono = 0.0  # time.monotonic() when the newest readout line was read
+        self.haptics_total: dict[str, int] = {}  # readout lines read so far per arm, including dropped ones
+        self.haptic_marks: list[tuple[str, int, float, float]] = []  # (arm, mark count, twist peak, grip peak)
+        self.haptics_applied = -1  # newest settings seq the recorder applied
+        self.haptics_error = ""  # the newest reload failure, cleared by the next applied seq
 
     def _note(self, line: str, when: datetime) -> None:
         """Add a problem if the line is a known error or any other failure."""
@@ -261,6 +275,20 @@ class Session:
         return [(STREAM_NAMES.get(i, i), self.rates.get(i, 0.0) if fresh else None, self.expected.get(i))
                 for i in ids]
 
+    def _haptics(self, arm: str, fields: dict[str, float]) -> None:
+        """Keep a readout line; a rise in the mark count records the twist and grip peaks of the last
+        second as a mark."""
+        lines = self.haptics.setdefault(arm, [])
+        before = lines[-1]["marks"] if lines else fields.get("marks", 0.0)
+        lines.append(fields)
+        del lines[:-HAPTICS_HISTORY]
+        self.haptics_total[arm] = self.haptics_total.get(arm, 0) + 1
+        self.haptics_mono = time.monotonic()
+        if fields.get("marks", 0.0) > before:
+            recent = lines[-10:]
+            self.haptic_marks.append((arm, int(fields["marks"]), max(r.get("twist", 0.0) for r in recent),
+                                      max(r.get("grip", 0.0) for r in recent)))
+
     def _status(self, what: str, fields: dict[str, int], when: datetime) -> None:
         if what == "session":
             self.total = fields.get("episodes") or None
@@ -297,6 +325,12 @@ class Session:
                 self._status(m.group(2), {k: int(v) for k, v in FIELD.findall(m.group(3))}, when)
             elif m := RATES.search(line):
                 self._rates({k: float(v) for k, v in RATE.findall(m.group(1))}, when)
+            elif m := HAPTICS_READOUT.match(line):
+                self._haptics(m.group(1), {k: float(v) for k, v in HAPTICS_FIELD.findall(m.group(2))})
+            elif m := HAPTICS_APPLIED.match(line):
+                self.haptics_applied, self.haptics_error = int(m.group(1)), ""
+            elif m := HAPTICS_FAILED.match(line):
+                self.haptics_error = m.group(1)
             else:
                 if CAMERA_FAILURE.search(line):
                     self.camera_failures += 1

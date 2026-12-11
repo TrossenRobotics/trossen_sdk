@@ -212,24 +212,36 @@ void TrossenArmComponent::configure(const nlohmann::json& config) {
   const size_t njoints = static_cast<size_t>(driver_->get_num_joints());
 
   // ── Gripper force feedback ───────────────────────────────────────────────
-  // Leader-only reverse channel: the follower's measured grasp effort is
-  // reflected onto this gripper through a cubic curve. Off by default.
-  if (config.contains("gripper_force_feedback")) {
-    gripper_force_feedback_ = config.at("gripper_force_feedback").get<bool>();
+  // Leader-only reverse channel: the follower's measured grasp effort pushes back on this
+  // gripper. Off unless a "gripper_feedback" block is given.
+  gripper_feedback_.reset();
+  for (const char* old_key : {"gripper_force_feedback", "gripper_feedback_leader_max",
+                              "gripper_feedback_follower_max", "gripper_feedback_offset"}) {
+    if (config.contains(old_key)) {
+      throw std::invalid_argument(
+        "TrossenArmComponent '" + get_identifier() + "': '" + old_key + "' is replaced by "
+        "the \"gripper_feedback\" block; remove it");
+    }
   }
-  // Rendering effort needs the gripper in effort mode, which only the passive
-  // leader sets up. An actuated arm keeps its gripper in position mode (follower)
-  // or external-effort mode (leader), and the driver rejects every effort command
-  // in either, which would stop the teleop mirror on its first tick.
-  if (gripper_force_feedback_ && !has_gripper_) {
-    throw std::runtime_error(
-      "TrossenArmComponent: 'gripper_force_feedback' needs a gripper, and this arm is "
-      "configured as 'no_gripper'");
-  }
-  if (gripper_force_feedback_ && actuated_) {
-    throw std::runtime_error(
-      "TrossenArmComponent: 'gripper_force_feedback' needs a passive leader "
-      "('actuated': false)");
+  if (config.contains("gripper_feedback")) {
+    // Rendering effort needs the gripper in effort mode, which only the passive
+    // leader sets up. An actuated arm keeps its gripper in position mode (follower)
+    // or external-effort mode (leader), and the driver rejects every effort command
+    // in either, which would stop the teleop mirror on its first tick.
+    if (!has_gripper_ || actuated_) {
+      throw std::invalid_argument(
+        "TrossenArmComponent '" + get_identifier() + "': 'gripper_feedback' needs a passive "
+        "leader with a gripper ('actuated': false); remove the block from this arm");
+    }
+    teleop::GripperFeedbackConfig feedback_cfg;
+    try {
+      config.at("gripper_feedback").get_to(feedback_cfg);
+    } catch (const std::invalid_argument& e) {
+      throw std::invalid_argument(
+        "TrossenArmComponent '" + get_identifier() + "': " + e.what());
+    }
+    feedback_cfg.validate(get_identifier());
+    gripper_feedback_.emplace(feedback_cfg);
   }
 
   // ── Contact haptics ──────────────────────────────────────────────────────
@@ -251,19 +263,6 @@ void TrossenArmComponent::configure(const nlohmann::json& config) {
     }
     haptics_cfg.validate(get_identifier());
     haptics_.emplace(haptics_cfg);
-  }
-  {
-    auto parse_curve = [&](const char* key, float& dst) {
-      if (!config.contains(key)) return;
-      dst = config.at(key).get<float>();
-      if (!std::isfinite(dst)) {
-        throw std::runtime_error(
-          std::string("TrossenArmComponent: '") + key + "' must be finite");
-      }
-    };
-    parse_curve("gripper_feedback_leader_max", gripper_feedback_leader_max_);
-    parse_curve("gripper_feedback_follower_max", gripper_feedback_follower_max_);
-    parse_curve("gripper_feedback_offset", gripper_feedback_offset_);
   }
 
   // ── Teleop gripper scaling (leader) ──────────────────────────────────────
@@ -559,6 +558,12 @@ std::optional<teleop::ContactEffort> TrossenArmComponent::read_contact_effort() 
 void TrossenArmComponent::apply_contact_haptics(const teleop::ContactEffort& effort,
                                                 double now_s) {
   if (!driver_ || !haptics_) return;
+  {
+    std::lock_guard<std::mutex> lock(readout_mutex_);
+    if (std::isfinite(effort.twist_nm)) {
+      readout_.twist_peak_nm = std::max(readout_.twist_peak_nm, std::abs(effort.twist_nm));
+    }
+  }
   const float vibration = haptics_->update(effort, now_s);
   // The handle keeps its last vibration, so only a change is sent.
   if (vibration == haptic_vibration_) return;
@@ -581,25 +586,64 @@ std::optional<float> TrossenArmComponent::read_gripper_effort() {
 }
 
 void TrossenArmComponent::apply_gripper_feedback(float follower_gripper_effort) {
-  if (!driver_) return;
-  // Cubic curve (from the bilateral reference): more resistance at higher grip
-  // efforts, with an offset that keeps the leader gripper open when nothing is
-  // grasped. leader = leader_max·norm^3 + offset.
-  float norm = 0.0f;
-  if (gripper_feedback_follower_max_ != 0.0f) {
-    norm = std::abs(follower_gripper_effort) / gripper_feedback_follower_max_;
-    // std::abs already guarantees norm >= 0, so only the upper bound can fire.
-    norm = std::min(norm, 1.0f);
+  if (!driver_ || !gripper_feedback_) return;
+  const float trigger_velocity =
+    static_cast<float>(driver_->get_robot_output().joint.gripper.velocity);
+  const double now_s = std::chrono::duration<double>(
+    std::chrono::steady_clock::now().time_since_epoch()).count();
+  const auto cmd = gripper_feedback_->update(follower_gripper_effort, trigger_velocity, now_s);
+  {
+    std::lock_guard<std::mutex> lock(readout_mutex_);
+    if (std::isfinite(follower_gripper_effort)) {
+      readout_.grip_peak_n = std::max(readout_.grip_peak_n, std::abs(follower_gripper_effort));
+    }
+    readout_.trigger_velocity_rad_s = trigger_velocity;
+    readout_.trigger_effort_n = static_cast<float>(cmd.effort_n);
+    readout_.oscillating = gripper_feedback_->oscillating();
   }
-  const double leader_effort =
-    gripper_feedback_leader_max_ * std::pow(norm, 3) + gripper_feedback_offset_;
-  // Ramp the rendered effort over 0.2s (linear interpolation) rather than
-  // applying it instantly. At the contact boundary the follower's measured
-  // effort flips rapidly between no-contact and contact; applying that to the
-  // leader instantly (goal_time 0) sets up a limit-cycle oscillation. The 0.2s
-  // ramp acts as a rate limiter that damps the chatter — matching the bilateral
-  // reference, which uses the same goal_time on this command.
-  driver_->set_gripper_effort(leader_effort, 0.2, false);
+  driver_->set_gripper_effort(cmd.effort_n, cmd.goal_time_s, false);
+}
+
+void TrossenArmComponent::post_feedback_config(const LeaderFeedbackConfig& config) {
+  if (config.haptics) {
+    if (!haptics_) {
+      throw std::invalid_argument(
+        "TrossenArmComponent '" + get_identifier() + "': no 'haptics' block configured; "
+        "start the session with one to tune it");
+    }
+    config.haptics->validate(get_identifier());
+  }
+  if (config.gripper_feedback) {
+    if (!gripper_feedback_) {
+      throw std::invalid_argument(
+        "TrossenArmComponent '" + get_identifier() + "': no 'gripper_feedback' block "
+        "configured; start the session with one to tune it");
+    }
+    config.gripper_feedback->validate(get_identifier());
+  }
+  std::lock_guard<std::mutex> lock(pending_feedback_mutex_);
+  pending_feedback_ = config;
+  pending_feedback_set_.store(true);
+}
+
+void TrossenArmComponent::sync_feedback_config() {
+  if (!pending_feedback_set_.load()) return;
+  std::lock_guard<std::mutex> lock(pending_feedback_mutex_);
+  pending_feedback_set_.store(false);
+  if (!pending_feedback_) return;
+  if (pending_feedback_->haptics && haptics_) haptics_->set_config(*pending_feedback_->haptics);
+  if (pending_feedback_->gripper_feedback && gripper_feedback_) {
+    gripper_feedback_->set_config(*pending_feedback_->gripper_feedback);
+  }
+  pending_feedback_.reset();
+}
+
+FeedbackReadout TrossenArmComponent::take_feedback_readout() {
+  std::lock_guard<std::mutex> lock(readout_mutex_);
+  const FeedbackReadout out = readout_;
+  readout_.twist_peak_nm = 0.0f;
+  readout_.grip_peak_n = 0.0f;
+  return out;
 }
 
 std::vector<float> TrossenArmComponent::read_cartesian() {
@@ -656,8 +700,9 @@ void TrossenArmComponent::prepare_for_teleop() {
     // tick instead of going slack and then stiffening.
     if (!has_gripper_) return;
     driver_->set_gripper_mode(trossen_arm::Mode::effort);
+    if (gripper_feedback_) gripper_feedback_->reset();
     driver_->set_gripper_effort(
-      gripper_force_feedback_ ? gripper_feedback_offset_ : 0.0, 0.0, false);
+      gripper_feedback_ ? gripper_feedback_->config().offset_n : 0.0f, 0.0, false);
     gripper_effort_engaged_ = true;
     return;
   }

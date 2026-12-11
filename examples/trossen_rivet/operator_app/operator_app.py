@@ -14,7 +14,13 @@ Pages, one decision each:
             the task list scrolls (drag it) when it is taller than the space on screen
   3 COUNT   how many episodes (episode_choices per task in config.yaml)
   4 SAFETY  the robot will move: checklist, Glide buttons; TV camera view (OFF, ALL, HEAD, WRISTS) when
-            config.yaml has camera_view; handle buzz on wrist twist (OFF, ON) when it has haptics; YES, START
+            config.yaml has camera_view; handle haptics (OFF, ON: the task's tuned profile) when it has haptics;
+            YES, START
+  TUNE      (HOME, TUNE HAPTICS) pick a task, then a practice session in which the wrist buzz and the
+            gripper push of each Glide are tuned live: QUIET measures the noise, MARK takes the spare Glide
+            button's two presses as where the feel should start and be strongest, FIND LIMIT raises the
+            gripper push until it chatters and keeps half; SAVE FOR TASK stores the task's profile, which
+            the SAFETY page's haptics ON then uses (haptics_tuning.py)
   LIVE      big status while a session runs; during a reset a SKIP RESET button starts the next episode;
             while an episode records, the records per second of every camera, arm, Glide and base stream;
             with the TV view on, buttons that switch the TV layout
@@ -61,6 +67,7 @@ from pathlib import Path
 
 import yaml
 
+import haptics_tuning as ht
 from status_display import (COLORS, MAX_PROBLEMS, TEXT, Session, describe, newest_log, recorder_pids,
                             recorder_running, robot_names, stall_timeout)
 
@@ -120,6 +127,8 @@ VIEW_LABELS = {None: "OFF", "all": "ALL", "head": "HEAD", "wrists": "WRISTS"}
 VIEW_KEYS = {"receiver": str, "receiver_port": int, "forward_port": int, "streams": list}
 # The robot config plus this session's TV view and handle haptics, written by start() when either is on.
 SESSION_ROBOT_CONFIG = HERE / "robot_config_session.json"
+TUNE_EPISODE_S = 3600  # a tuning session is one practice episode of up to this long
+GLIDE_BUTTON_NAMES = {0: "TOP", 1: "LEFT", 2: "BOTTOM", 3: "RIGHT"}
 TASK_KEYS = {"id": str, "name": str, "text": str, "episode_s": int, "reset_s": int,
              "episode_choices": list, "default_episodes": int}
 
@@ -184,11 +193,17 @@ def load_config() -> dict:
             raise ValueError(f"{where}: streams must list camera ids, e.g. [camera_main, camera_left]")
     haptics = cfg.get("haptics")
     if haptics is not None:
-        leaders = haptics.get("leaders") if isinstance(haptics, dict) else None
-        if set(haptics if isinstance(haptics, dict) else ()) != {"leaders"} or not isinstance(leaders, list) \
-                or not leaders or not all(isinstance(a, str) for a in leaders):
-            raise ValueError("config.yaml: haptics must be {leaders: [<Glide arm ids>]}, "
-                             "e.g. {leaders: [glide_left, glide_right]}")
+        shape = ("config.yaml: haptics must be {leaders: [<Glide arm ids>], marks: {<arm id>: <spare button bit>}}, "
+                 "e.g. {leaders: [glide_left, glide_right], marks: {glide_left: 2, glide_right: 3}}")
+        if not isinstance(haptics, dict) or not set(haptics) <= {"leaders", "marks"}:
+            raise ValueError(shape)
+        leaders = haptics.get("leaders")
+        if not isinstance(leaders, list) or not leaders or not all(isinstance(a, str) for a in leaders):
+            raise ValueError(shape)
+        marks = haptics.setdefault("marks", {})
+        if not isinstance(marks, dict) or not all(a in leaders and isinstance(b, int) and 0 <= b <= 3
+                                                  for a, b in marks.items()):
+            raise ValueError(shape + "; marks name leaders and a bit 0 to 3")
     return cfg
 
 
@@ -309,10 +324,37 @@ class DryRun:
         self.stop = threading.Event()
         self.stop_hangs = stop_hangs
         self.kill = threading.Event()
+        self.live: dict | None = None  # the newest live haptics settings the app wrote
+        ht.PROFILES = self.root / "haptic_profiles.json"
+        ht.LIVE_FILE = self.root / "haptics_live.json"
+        self.marks: dict[str, int] = {}  # dry-run mark presses per arm (keys m and n)
 
     def start(self, env: dict) -> tuple[bool, str]:
         threading.Thread(target=self._run, args=(env,), daemon=True).start()
         return True, "started (dry run)"
+
+    def mark(self, arm: str) -> None:
+        self.marks[arm] = self.marks.get(arm, 0) + 1
+
+    def _haptics(self, f, t: float, applied: int, oscillating: set) -> tuple[int, set]:
+        """Two readout lines per leader (the loop runs every 0.2 s): light noise, and every 8 s a 3 s contact
+        that twists to about 1.5 N*m and grips to about 50 N. A gripper push of 14 N or more chatters."""
+        live = self.live or {"seq": 0, "leaders": {}}
+        if live["seq"] != applied:
+            applied, oscillating = live["seq"], set()
+            f.write(f"[haptics] applied seq={applied}\n")
+        contact = (t % 8.0) > 5.0
+        for _ in range(2):
+            for arm, blocks in live["leaders"].items():
+                twist = abs(random.gauss(0.08, 0.05)) + (1.5 * random.uniform(0.7, 1.0) if contact else 0.0)
+                grip = abs(random.gauss(1.5, 1.0)) + (50 * random.uniform(0.7, 1.0) if contact else 0.0)
+                g = blocks.get("gripper_feedback", {})
+                if contact and g.get("leader_max_n", 0) >= 14 and grip > g.get("contact_on_n", 0):
+                    oscillating.add(arm)
+                osc = arm in oscillating
+                f.write(f"[haptics] {arm} twist={twist:.3f} grip={grip:.3f} trig_vel={random.gauss(0, 0.1):.3f} "
+                        f"trig_n={g.get('offset_n', 0):.3f} osc={int(osc)} marks={self.marks.get(arm, 0)}\n")
+        return applied, oscillating
 
     def _run(self, env: dict) -> None:
         self.running = True
@@ -322,6 +364,10 @@ class DryRun:
         log = parent / "logs" / f"{name}.log"
         log.parent.mkdir(parents=True, exist_ok=True)
         ep_s, reset_s, num = 40 if self.camera_fault else 12, 20, int(env["NUM"])
+        tuning = bool(env.get("HAPTICS_LIVE"))
+        if tuning:
+            ep_s = int(env["EP_S"])
+        applied, oscillating = -1, set()
 
         def say(text: str) -> None:
             with log.open("a") as f:
@@ -345,6 +391,8 @@ class DryRun:
                 with log.open("a") as f:
                     if dead:
                         f.write("[ZedPushProducer] grab() failed: CAMERA REBOOTING\n")
+                    if tuning:
+                        applied, oscillating = self._haptics(f, now - start, applied, oscillating)
                     if now >= next_rates:
                         next_rates += 1
                         rates = {k: (0.0 if dead and k == "camera_left" else v * random.uniform(0.98, 1.0))
@@ -431,6 +479,7 @@ class OperatorApp:
         self.view_layout: str | None = None  # TV camera view for the next session; off when the app starts
         self.session_view = False  # the running session sends video to the TV
         self.haptics_on = False  # handle haptics for the next session; off when the app starts
+        self.tuning: dict | None = None  # the haptics tuning session's state, while one runs (start_tune)
 
         self.session: Session | None = None
         self.started_mono = time.monotonic()
@@ -477,6 +526,9 @@ class OperatorApp:
 
         self.page = ""
         self.anim_job = None
+        if dry:  # keys m and n press the dry-run MARK buttons of the left and right Glide
+            self.root.bind("<KeyPress-m>", lambda _: self.dry_mark(0))
+            self.root.bind("<KeyPress-n>", lambda _: self.dry_mark(1))
         self.show("home")
         self.tick()
 
@@ -623,6 +675,9 @@ class OperatorApp:
         self.cam_btn = self.big_button(row, "RESTART CAMERAS", BLUE, lambda: self.restart_cameras(auto=False),
                                        state="normal" if can else "disabled")
         self.cam_btn.pack(fill="x", pady=(16, 0))
+        if "haptics" in self.cfg:
+            self.big_button(row, "TUNE HAPTICS", ORANGE, self.begin_tune,
+                            state="normal" if ok else "disabled").pack(fill="x", pady=(16, 0))
 
     def page_lift(self) -> None:
         self.title("Before you start: will the lift hit anything?")
@@ -702,8 +757,9 @@ class OperatorApp:
                              lambda v: (setattr(self, "view_layout", v), self.show("safety")), cols=4,
                              label=lambda v: VIEW_LABELS[v])
         if "haptics" in self.cfg:
-            tk.Label(self.body, text="Handle buzz when the wrist twists", font=self.f_bold, bg=BG,
-                     fg="white").pack(anchor="w", padx=20)
+            tuned = self.task is not None and self.task["id"] in ht.load_profiles()
+            tk.Label(self.body, text="Handle haptics (" + ("this task's tuned profile" if tuned else "defaults")
+                     + ")", font=self.f_bold, bg=BG, fg="white").pack(anchor="w", padx=20)
             self.choice_grid([False, True], self.haptics_on,
                              lambda on: (setattr(self, "haptics_on", on), self.show("safety")), cols=2,
                              label=lambda on: "ON" if on else "OFF")
@@ -848,21 +904,21 @@ class OperatorApp:
 
         threading.Thread(target=run, daemon=True).start()
 
-    def session_robot_config(self, view: bool, haptics: bool) -> str:
-        """Write the robot config with this session's video_forward block (view) and a default haptics
-        block on each haptics leader (haptics) added; returns its path."""
+    def session_robot_config(self, view: bool, leaders: dict | None) -> str:
+        """Write the robot config with this session's video_forward block (view) and each haptics leader's
+        blocks (leaders: {arm: {"haptics": ..., "gripper_feedback": ...}}) added; returns its path."""
         cfg = json.loads(Path(self.cfg["robot_config"]).read_text())
         if view:
             v = self.cfg["camera_view"]
             cfg["backend"]["video_forward"] = {"port": v["forward_port"], "streams": v["streams"]}
-        if haptics:
+        if leaders:
             arms = cfg["hardware"]["arms"]
-            for leader in self.cfg["haptics"]["leaders"]:
+            for leader, blocks in leaders.items():
                 if leader not in arms:
                     raise ValueError(f"haptics leader {leader!r} is not an arm in the robot config "
                                      f"({', '.join(arms)}); fix haptics.leaders in config.yaml")
-                arms[leader]["haptics"] = {}
-        SESSION_ROBOT_CONFIG.write_text(json.dumps(cfg, indent=2) + "\n")
+                arms[leader].update(blocks)
+        ht.write_atomic(SESSION_ROBOT_CONFIG, cfg)
         return str(SESSION_ROBOT_CONFIG)
 
     def read_config(self) -> dict:
@@ -913,7 +969,9 @@ class OperatorApp:
         haptics = self.haptics_on and "haptics" in self.cfg
         if (self.session_view or haptics) and not self.dry:
             try:
-                robot_config = self.session_robot_config(view=self.session_view, haptics=haptics)
+                leaders = (ht.task_blocks(t["id"], self.cfg["haptics"]["leaders"], tuning=False)
+                           if haptics else None)
+                robot_config = self.session_robot_config(view=self.session_view, leaders=leaders)
             except (OSError, ValueError, KeyError, TypeError) as e:
                 self.message = (f"Could not set up the TV view or haptics, call support:\n{e}", "#ff8080")
                 self.show("home")
@@ -930,6 +988,10 @@ class OperatorApp:
         self.message = ("", "white")
         self.cam_message = ("", "white")
         self.show("live")
+        self.launch(env)
+
+    def launch(self, env: dict) -> None:
+        """Run start_session.sh with env (or the dry run) and report through after_start()."""
         if self.dry:
             self.after_start(*self.dry.start(env))
             return
@@ -959,6 +1021,387 @@ class OperatorApp:
                 os.kill(pid, signal.SIGUSR1)
             except ProcessLookupError:
                 pass  # the recorder exited between the lookup and the signal
+
+    # ---------- haptics tuning ----------
+    def begin_tune(self) -> None:
+        try:
+            self.cfg = self.read_config()
+        except ValueError as e:
+            self.message = (f"Setup file problem, call support:\n{e}", "#ff8080")
+            self.show("home")
+            return
+        self.parent = Path(self.cfg["collection_folder"])
+        self.message = ("", "white")
+        self.scroll_pos.clear()
+        self.show("tune_task")
+
+    def page_tune_task(self) -> None:
+        self.title("Tune haptics: which task?")
+        self.nav("home", lambda: self.show("tune_safety"), next_ok=self.task is not None)
+        profiles = ht.load_profiles()
+        self.choice_grid(self.cfg["tasks"], self.task, lambda t: (setattr(self, "task", t), self.show("tune_task")),
+                         cols=1, label=lambda t: f"{t['name']}\n" + ("tuned" if t["id"] in profiles else "not tuned yet"),
+                         parent=self.scroll_area("tune_task"))
+
+    def mark_help(self) -> str:
+        names = {a: ("LEFT" if "left" in a else "RIGHT" if "right" in a else a) for a in self.cfg["haptics"]["leaders"]}
+        marks = self.cfg["haptics"]["marks"]
+        if not marks:
+            return "No MARK buttons in config.yaml (haptics.marks): MARK is off."
+        return "MARK buttons: " + ", ".join(f"{names[a]} Glide {GLIDE_BUTTON_NAMES[b]}" for a, b in marks.items())
+
+    def page_tune_safety(self) -> None:
+        self.title(f"Tune: {self.task['name']}")
+        tk.Label(self.body, text="THE ROBOT WILL MOVE BY ITSELF:\narms go to their start pose,\nthe lift goes to the "
+                                 "middle.", font=self.f_bold, bg=COLORS["STOPPED"], fg="white",
+                 justify="left", padx=16, pady=12).pack(fill="x", padx=20)
+        text = ("1.  Arms and lift are clear of people.\n"
+                "2.  You hold both Glides, resting at neutral.\n"
+                "3.  The task's objects are in reach.\n\n"
+                "This is a PRACTICE session: nothing is saved except the haptics you SAVE FOR TASK. "
+                "The gripper push moves the trigger, and with it the robot's gripper.\n\n" + self.mark_help())
+        tk.Label(self.body, text=text, font=self.f_text, bg=BG, fg="white", justify="left",
+                 wraplength=self.w - 40).pack(anchor="w", padx=20, pady=16)
+        self.nav("tune_task", self.start_tune, next_text="YES, START", next_ok=self.can_start()[0])
+
+    def start_tune(self) -> None:
+        ok, why = self.can_start()
+        if not ok:
+            self.message = (why, "#ffd24d")
+            self.show("home")
+            return
+        t = self.task
+        arms = self.cfg["haptics"]["leaders"]
+        self.tuning = {"task": t, "arms": arms, "blocks": ht.task_blocks(t["id"], arms, tuning=True),
+                       "arm": arms[0], "channel": "twist", "seq": 0, "step": "", "data": {}, "note": "",
+                       "cap": {}, "marks_seen": 0, "live": False}
+        try:
+            self.write_live()
+            robot_config = self.cfg["robot_config"] if self.dry else \
+                self.session_robot_config(view=False, leaders=self.tuning["blocks"])
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            self.tuning = None
+            self.message = (f"Could not set up haptics tuning, call support:\n{e}", "#ff8080")
+            self.show("home")
+            return
+        env = dict(os.environ, NUM="1", EP_S=str(TUNE_EPISODE_S), RESET_S="0", TASK=t["text"],
+                   PREFIX=f"rivet_{t['id']}", OPERATOR="tuning", PRACTICE="1", PARENT=self.cfg["collection_folder"],
+                   PRACTICE_DIR=self.cfg["practice_folder"], RECORDER=self.cfg["recorder"], ROBOT_CONFIG=robot_config,
+                   HAPTICS_LIVE=str(ht.LIVE_FILE),
+                   HAPTICS_MARKS=",".join(f"{a}:{b}" for a, b in self.cfg["haptics"]["marks"].items()))
+        self.starting = True
+        self.last_session_practice = True
+        self.session_view = False
+        self.message = ("", "white")
+        self.cam_message = ("", "white")
+        self.show("tune")
+        self.launch(env)
+
+    def dry_mark(self, index: int) -> None:
+        if self.dry and self.tuning and index < len(self.tuning["arms"]):
+            self.dry.mark(self.tuning["arms"][index])
+
+    def write_live(self) -> None:
+        """Send the current values to the recorder: the buzz is silenced while the gripper is tuned, so
+        its pulses don't read as trigger chatter."""
+        tn = self.tuning
+        tn["seq"] += 1
+        payload = ht.live_payload(tn["seq"], tn["blocks"], set(tn["arms"]) if tn["channel"] == "grip" else set())
+        ht.write_atomic(ht.LIVE_FILE, payload)
+        if self.dry:
+            self.dry.live = payload
+
+    def tune_set(self, **changes) -> None:
+        tn = self.tuning
+        if changes.get("channel", tn["channel"]) != tn["channel"] or changes.get("arm", tn["arm"]) != tn["arm"]:
+            tn["step"], tn["data"], tn["note"] = "", {}, ""
+        tn.update(changes)
+        if "channel" in changes:
+            self.write_live()
+        self.show("tune")
+
+    def tune_values(self) -> dict:
+        tn = self.tuning
+        blocks = tn["blocks"][tn["arm"]]
+        return blocks["haptics"] if tn["channel"] == "twist" else blocks["gripper_feedback"]
+
+    def grip_on(self) -> bool:
+        g = self.tuning["blocks"][self.tuning["arm"]]["gripper_feedback"]
+        return g["leader_max_n"] > 0 or g["offset_n"] > 0
+
+    def strength_cap(self) -> float:
+        tn = self.tuning
+        g = tn["blocks"][tn["arm"]]["gripper_feedback"]
+        return min(tn["cap"].get(tn["arm"], ht.MAX_TRIGGER_N), ht.MAX_TRIGGER_N - g["offset_n"])
+
+    def tune_adjust(self, what: str, step: float) -> None:
+        """One +/- press on the selected arm and channel, kept inside what the recorder accepts."""
+        v = self.tune_values()
+        if what == "start" and self.tuning["channel"] == "twist":
+            v["twist_deadband_nm"] = round(min(max(0.0, v["twist_deadband_nm"] + step), v["twist_max_nm"] - 0.05), 3)
+        elif what == "full" and self.tuning["channel"] == "twist":
+            v["twist_max_nm"] = round(max(v["twist_max_nm"] + step, v["twist_deadband_nm"] + 0.05), 3)
+        elif what == "start":
+            v["contact_on_n"] = round(min(max(0.0, v["contact_on_n"] + step), v["follower_max_n"] - 1.0), 1)
+            v["contact_off_n"] = min(v["contact_off_n"], v["contact_on_n"])
+        elif what == "full":
+            v["follower_max_n"] = round(max(v["follower_max_n"] + step, v["contact_on_n"] + 1.0), 1)
+        elif what == "strength":
+            v["leader_max_n"] = round(min(max(0.0, v["leader_max_n"] + step), self.strength_cap()), 1)
+        elif what == "damping":
+            v["damping_n_s_per_rad"] = round(max(0.0, v["damping_n_s_per_rad"] + step), 2)
+        self.write_live()
+        self.show("tune")
+
+    def toggle_grip(self) -> None:
+        tn = self.tuning
+        g = tn["blocks"][tn["arm"]]["gripper_feedback"]
+        if self.grip_on():
+            g.update(leader_max_n=0.0, offset_n=0.0)
+        else:
+            tuned = {k: g[k] for k in ("contact_on_n", "contact_off_n", "follower_max_n")}
+            g.update(ht.GRIP_START, **tuned)
+            g["leader_max_n"] = min(g["leader_max_n"], self.strength_cap())
+        self.write_live()
+        self.show("tune")
+
+    def tune_step(self, step: str) -> None:
+        """Start QUIET, MARK or FIND LIMIT on the selected arm and channel."""
+        tn = self.tuning
+        s = self.session
+        tn["step"], tn["note"] = step, ""
+        tn["data"] = {"t0": time.monotonic(),
+                      "total0": s.haptics_total.get(tn["arm"], 0) if s else 0,
+                      "marks0": len(s.haptic_marks) if s else 0}
+        if step == "limit":
+            g = tn["blocks"][tn["arm"]]["gripper_feedback"]
+            tn["data"]["restore"] = g["leader_max_n"]
+            tn["cap"].pop(tn["arm"], None)
+            g["leader_max_n"] = min(5.0, ht.MAX_TRIGGER_N - g["offset_n"])
+            self.write_live()
+            tn["data"].update(next_s=time.monotonic() + 1.0, seq=tn["seq"],
+                              total_at_post=tn["data"]["total0"])
+        self.show("tune")
+
+    def save_tune(self) -> None:
+        tn = self.tuning
+        leaders = {}
+        for arm, blocks in tn["blocks"].items():
+            g = blocks["gripper_feedback"]
+            leaders[arm] = {"haptics": blocks["haptics"]}
+            if g["leader_max_n"] > 0 or g["offset_n"] > 0:
+                leaders[arm]["gripper_feedback"] = g
+        try:
+            ht.save_profile(tn["task"]["id"], leaders)
+            tn["note"] = f"Saved for {tn['task']['name']}. Real sessions of this task use it when haptics is ON."
+        except OSError as e:
+            tn["note"] = f"Could not save: {e}"
+        self.show("tune")
+
+    def stop_tune(self) -> None:
+        if self.dry:
+            self.dry.stop.set()
+            return
+        for pid in recorder_pids():
+            try:
+                os.kill(pid, signal.SIGINT)
+            except ProcessLookupError:
+                pass  # the recorder exited between the lookup and the signal
+
+    def tune_buttons(self, items: list) -> None:
+        """A row of small buttons: (text, command, enabled)."""
+        row = tk.Frame(self.body, bg=BG)
+        row.pack(fill="x", padx=16, pady=3)
+        for text, cmd, ok in items:
+            tk.Button(row, text=text, font=self.f_small_bold, bg=BLUE if ok else DISABLED, fg="white",
+                      activebackground=BLUE, activeforeground="white", disabledforeground="#dddddd", relief="flat",
+                      bd=0, pady=12, command=cmd, state="normal" if ok else "disabled").pack(
+                side="left", expand=True, fill="x", padx=4)
+
+    def page_tune(self) -> None:
+        tn = self.tuning
+        if tn is None:
+            self.show("home")
+            return
+        tk.Label(self.body, text=f"Tune: {tn['task']['name']}", font=self.f_bold, bg=BG, fg="white",
+                 wraplength=self.w - 40, justify="left").pack(anchor="w", padx=20, pady=(16, 6))
+        bottom = tk.Frame(self.body, bg=BG)
+        bottom.pack(side="bottom", fill="x", padx=20, pady=12)
+        self.big_button(bottom, "SAVE FOR TASK", COLORS["RECORDING"], self.save_tune).pack(
+            side="left", expand=True, fill="x", padx=(0, 6))
+        self.big_button(bottom, "STOP", COLORS["STOPPED"], self.stop_tune).pack(side="left", expand=True, fill="x")
+        names = {a: ("LEFT" if "left" in a else "RIGHT" if "right" in a else a) for a in tn["arms"]}
+        self.choice_grid(tn["arms"], tn["arm"], lambda a: self.tune_set(arm=a), cols=len(tn["arms"]),
+                         label=lambda a: names[a])
+        self.choice_grid(["twist", "grip"], tn["channel"], lambda c: self.tune_set(channel=c), cols=2,
+                         label=lambda c: "WRIST BUZZ" if c == "twist" else "GRIPPER PUSH")
+        self.tune_canvas = tk.Canvas(self.body, bg="#1b1b1b", height=int(self.w * 0.38), highlightthickness=0)
+        self.tune_canvas.pack(fill="x", padx=20, pady=(10, 4))
+        self.tune_label = tk.Label(self.body, font=self.f_small, bg=BG, fg="white", justify="left", anchor="w",
+                                   wraplength=self.w - 40)
+        self.tune_label.pack(fill="x", padx=20, pady=(0, 6))
+        live = tn["live"]
+        idle = live and not tn["step"]
+        twist = tn["channel"] == "twist"
+        unit = "N*m" if twist else "N"
+        small, big = (0.05, 0.1) if twist else (1.0, 5.0)
+        self.tune_buttons([("QUIET 10 s", lambda: self.tune_step("quiet"), idle),
+                           ("MARK START + HARDEST", lambda: self.tune_step("mark"),
+                            idle and bool(self.cfg["haptics"]["marks"].get(tn["arm"]) is not None)),
+                           ("CANCEL", lambda: self.tune_cancel(), bool(tn["step"]))])
+        self.tune_buttons([(f"START -{small:g}", lambda: self.tune_adjust("start", -small), idle),
+                           (f"START +{small:g}", lambda: self.tune_adjust("start", small), idle),
+                           (f"FULL -{big:g}", lambda: self.tune_adjust("full", -big), idle),
+                           (f"FULL +{big:g}", lambda: self.tune_adjust("full", big), idle)])
+        if not twist:
+            on = self.grip_on()
+            self.tune_buttons([("PUSH OFF" if on else "PUSH ON", self.toggle_grip, idle),
+                               ("STRENGTH -1", lambda: self.tune_adjust("strength", -1.0), idle and on),
+                               ("STRENGTH +1", lambda: self.tune_adjust("strength", 1.0), idle and on),
+                               ("FIND LIMIT", lambda: self.tune_step("limit"), idle and on)])
+            self.tune_buttons([("DAMPING -0.5", lambda: self.tune_adjust("damping", -0.5), idle and on),
+                               ("DAMPING +0.5", lambda: self.tune_adjust("damping", 0.5), idle and on)])
+        tn["unit"] = unit
+        self.refresh_tune(self.running())
+
+    def tune_cancel(self) -> None:
+        tn = self.tuning
+        if tn["step"] == "limit":
+            g = tn["blocks"][tn["arm"]]["gripper_feedback"]
+            g["leader_max_n"] = min(tn["data"].get("restore", 0.0), self.strength_cap())
+            self.write_live()
+        tn["step"], tn["data"], tn["note"] = "", {}, "Cancelled."
+        self.show("tune")
+
+    def refresh_tune(self, running: bool) -> None:
+        tn = self.tuning
+        if tn is None or not hasattr(self, "tune_label") or not self.tune_label.winfo_exists():
+            return
+        s = self.session
+        lines = s.haptics.get(tn["arm"], []) if s is not None else []
+        fresh = s is not None and time.monotonic() - s.haptics_mono < 1.0
+        live = running and fresh
+        if live != tn["live"]:
+            tn["live"] = live
+            self.show("tune")
+            return
+        key = "twist" if tn["channel"] == "twist" else "grip"
+        self.run_tune_step(s, lines, key, fresh)
+        v = self.tune_values()
+        if tn["channel"] == "twist":
+            start, full = v["twist_deadband_nm"], v["twist_max_nm"]
+            values = (f"Buzz starts at {start:.2f} N*m, strongest at {full:.2f} N*m")
+        else:
+            start, full = v["contact_on_n"], v["follower_max_n"]
+            cap = tn["cap"].get(tn["arm"])
+            values = (f"Push {'ON' if self.grip_on() else 'OFF'}: starts at {start:.1f} N grip, hardest at "
+                      f"{full:.1f} N\nstrength {v['leader_max_n']:.0f} N" + (f" (limit {cap:.0f})" if cap else "")
+                      + f", damping {v['damping_n_s_per_rad']:.1f}, holds open with {v['offset_n']:.0f} N")
+        now = lines[-1] if lines else {}
+        osc = now.get("osc", 0.0) >= 1.0 and tn["channel"] == "grip"
+        sent = s is not None and s.haptics_applied >= tn["seq"]
+        state = (describe(s, running)[1] if not live else
+                 f"now {now.get(key, 0.0):.2f} {tn.get('unit', '')}" + ("   CHATTER: push stopped" if osc else ""))
+        status = "" if not live else ("settings live" if sent else "sending settings...")
+        err = f"\nRecorder refused the settings: {s.haptics_error}" if s is not None and s.haptics_error else ""
+        self.tune_label.configure(
+            text=f"{values}\n{state}   {status}{err}\n{self.tune_instruction()}{tn['note']}",
+            fg="#ff8080" if osc or err else "white")
+        self.draw_tune(lines[-100:], key, start, full)
+
+    def tune_instruction(self) -> str:
+        tn = self.tuning
+        arm = "LEFT" if "left" in tn["arm"] else "RIGHT"
+        if tn["step"] == "quiet":
+            left = max(0, ht.QUIET_S - int(time.monotonic() - tn["data"]["t0"]))
+            what = ("move the arm freely, slow and fast, twisting the wrist" if tn["channel"] == "twist" else
+                    "open and close the trigger in the air, slow and fast")
+            return f"QUIET ({arm}): {what}. Touch nothing. {left} s\n"
+        if tn["step"] == "mark":
+            bit = self.cfg["haptics"]["marks"][tn["arm"]]
+            which = "START (where you want to feel it begin)" if "start" not in tn["data"] else \
+                "HARDEST (where it should be strongest)"
+            return f"MARK ({arm}): do the task, press the {GLIDE_BUTTON_NAMES[bit]} button at {which}\n"
+        if tn["step"] == "limit":
+            g = tn["blocks"][tn["arm"]]["gripper_feedback"]
+            return (f"FIND LIMIT ({arm}): hold the object and squeeze and release. Strength "
+                    f"{g['leader_max_n']:.0f} N, rising each second until it chatters\n")
+        return ""
+
+    def run_tune_step(self, s, lines: list, key: str, fresh: bool) -> None:
+        """Advance QUIET, MARK or FIND LIMIT from the readout lines."""
+        tn = self.tuning
+        step, d = tn["step"], tn["data"]
+        if not step or s is None:
+            return
+        arm = tn["arm"]
+        blocks = tn["blocks"][arm]
+        if step == "quiet" and time.monotonic() - d["t0"] >= ht.QUIET_S:
+            new = s.haptics_total.get(arm, 0) - d["total0"]
+            samples = [line.get(key, 0.0) for line in lines[-new:]] if new > 0 else []
+            if len(samples) < ht.QUIET_S * 5:
+                tn["note"] = "QUIET got too few readings; try again."
+            else:
+                tn["note"] = "QUIET: " + ht.apply_quiet(tn["channel"], blocks, samples)
+                self.write_live()
+            tn["step"], tn["data"] = "", {}
+            self.show("tune")
+        elif step == "mark":
+            for m_arm, _, twist, grip in s.haptic_marks[d["marks0"]:]:
+                d["marks0"] += 1
+                if m_arm != arm:
+                    continue
+                value = twist if key == "twist" else grip
+                if "start" not in d:
+                    d["start"] = value
+                    tn["note"] = f"START marked at {value:.2f}."
+                else:
+                    tn["note"] = "MARK: " + ht.apply_marks(tn["channel"], blocks, d["start"], value)
+                    tn["step"], tn["data"] = "", {}
+                    self.write_live()
+                    self.show("tune")
+                    return
+        elif step == "limit":
+            g = blocks["gripper_feedback"]
+            if not fresh:
+                g["leader_max_n"] = min(d["restore"], self.strength_cap())
+                tn["note"] = "FIND LIMIT stopped: no readings from the recorder."
+                tn["step"], tn["data"] = "", {}
+                self.write_live()
+                self.show("tune")
+                return
+            since = s.haptics_total.get(arm, 0) - d["total_at_post"]
+            applied = s.haptics_applied >= d["seq"]
+            chatter = applied and since > 0 and any(line.get("osc", 0.0) >= 1.0 for line in lines[-since:])
+            top = ht.MAX_TRIGGER_N - g["offset_n"]
+            if chatter or (time.monotonic() >= d["next_s"] and g["leader_max_n"] >= top):
+                cap = round(g["leader_max_n"] / 2.0, 1) if chatter else top
+                tn["cap"][arm] = cap
+                g["leader_max_n"] = min(d["restore"] or cap, cap)
+                tn["note"] = (f"Chattered at {g['leader_max_n'] if not chatter else cap * 2:.0f} N: limit set to {cap:.0f} N."
+                              if chatter else f"No chatter up to {top:.0f} N: no limit below the maximum.")
+                tn["step"], tn["data"] = "", {}
+                self.write_live()
+                self.show("tune")
+            elif time.monotonic() >= d["next_s"] and applied:
+                g["leader_max_n"] = min(g["leader_max_n"] + 1.0, top)
+                self.write_live()
+                d.update(next_s=time.monotonic() + 1.0, seq=tn["seq"], total_at_post=s.haptics_total.get(arm, 0))
+
+    def draw_tune(self, lines: list, key: str, start: float, full: float) -> None:
+        c = self.tune_canvas
+        c.delete("all")
+        w, h = max(c.winfo_width(), 10), int(c.cget("height"))
+        values = [line.get(key, 0.0) for line in lines]
+        top = max([full * 1.25] + values) or 1.0
+        y = lambda v: h - 8 - (h - 16) * min(v, top) / top
+        for value, color, text in ((start, "#7dff9a", "start"), (full, "#e07000", "hardest")):
+            c.create_line(0, y(value), w, y(value), fill=color, dash=(6, 4))
+            c.create_text(w - 6, y(value) - 4, text=f"{text} {value:.2f}", fill=color, anchor="se", font=self.f_small)
+        if len(values) > 1:
+            step = w / 99
+            c.create_line(*[p for i, v in enumerate(values) for p in (i * step, y(v))], fill="white", width=2)
+        c.create_text(6, 6, text="last 10 s", fill=GRAY_TEXT, anchor="nw", font=self.f_small)
 
     # ---------- cameras ----------
     def camera_names(self, serials: list[str]) -> str:
@@ -1171,14 +1614,19 @@ class OperatorApp:
         if self.session is not None and self.session.practice:
             small = "PRACTICE - not saved\n" + small
 
-        if running and self.page != "live":
-            self.show("live")
+        if running and self.page not in ("live", "tune"):
+            self.show("tune" if self.tuning else "live")
         if self.page in ("home", "live"):
             color, fg = COLORS[state], TEXT[state]
             self.panel.configure(bg=color)
             for label, text in ((self.p_big, big), (self.p_mid, mid), (self.p_small, small)):
                 label.configure(text=text, bg=color, fg=fg)
             self.refresh_problems()
+        if self.page == "tune":
+            self.refresh_tune(running)
+            if not running and not self.starting:
+                self.tuning = None
+                self.show("home")
         if self.page == "live":
             self.refresh_live_box()
             self.refresh_rates()

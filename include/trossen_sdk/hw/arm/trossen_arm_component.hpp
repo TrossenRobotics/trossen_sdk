@@ -6,6 +6,7 @@
 #ifndef TROSSEN_SDK__HW__ARM__TROSSEN_ARM_COMPONENT_HPP_
 #define TROSSEN_SDK__HW__ARM__TROSSEN_ARM_COMPONENT_HPP_
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -16,10 +17,41 @@
 
 #include "trossen_sdk/hw/hardware_component.hpp"
 #include "trossen_sdk/hw/teleop/command_source.hpp"
+#include "trossen_sdk/hw/teleop/contact_haptics.hpp"
+#include "trossen_sdk/hw/teleop/gripper_feedback.hpp"
 #include "trossen_sdk/hw/teleop/teleop_capable.hpp"
 #include "trossen_sdk/utils/one_euro_filter.hpp"
 
 namespace trossen::hw::arm {
+
+/**
+ * @brief New haptics values for a running passive leader.
+ *
+ * Each block present must be one the arm was configured with: a post changes values, it never
+ * turns a channel on or off.
+ */
+struct LeaderFeedbackConfig {
+  /// New twist haptics values, or nullopt to keep the current ones.
+  std::optional<teleop::ContactHapticsConfig> haptics;
+  /// New gripper force feedback values, or nullopt to keep the current ones.
+  std::optional<teleop::GripperFeedbackConfig> gripper_feedback;
+};
+
+/**
+ * @brief What a passive leader's haptics saw since the previous take_feedback_readout().
+ */
+struct FeedbackReadout {
+  /// Largest follower wrist twist magnitude (N*m).
+  float twist_peak_nm{0.0f};
+  /// Largest follower grip effort magnitude (N).
+  float grip_peak_n{0.0f};
+  /// Latest leader trigger speed (rad/s), positive when opening.
+  float trigger_velocity_rad_s{0.0f};
+  /// Latest effort sent to the leader gripper (N).
+  float trigger_effort_n{0.0f};
+  /// True while the gripper feedback's oscillation stop is holding.
+  bool oscillating{false};
+};
 
 /**
  * @brief Hardware component for Trossen Robotics robot arms.
@@ -150,6 +182,25 @@ public:
   /// @brief The last joint-space teleop command sent to the driver, after the
   ///        command clamp and the smoothing filter; positions in rad, gripper in m
   teleop::SentCommand sent_command() const override;
+
+  /**
+   * @brief Give a running passive leader new haptics values; the teleop thread takes them within
+   *        one mirror tick. Callable from any thread.
+   * @param config Blocks to replace; each must be one this arm was configured with.
+   * @throws std::invalid_argument if a value is invalid or a block is not configured on this arm.
+   */
+  void post_feedback_config(const LeaderFeedbackConfig& config);
+
+  /**
+   * @brief Peaks since the previous call and the latest trigger state. Meant for one reader.
+   * @return The readout; all zero on an arm without haptics or gripper feedback.
+   */
+  FeedbackReadout take_feedback_readout();
+
+  /// @brief True if this arm has a "haptics" block.
+  bool has_contact_haptics() const { return haptics_.has_value(); }
+  /// @brief True if this arm has a "gripper_feedback" block.
+  bool has_gripper_feedback() const { return gripper_feedback_.has_value(); }
   /// @brief "joint_0" to "joint_<n-1>", matching the arm's joint state stream
   std::vector<std::string> command_names() const override;
 
@@ -165,9 +216,11 @@ private:
   std::optional<float> read_gripper_effort();
 
   /// Leader role: render gripper force feedback from the follower's measured
-  /// gripper effort (N) via the cubic curve. Only meaningful when
-  /// gripper_force_feedback_ is set.
+  /// gripper effort (N). No-op without a "gripper_feedback" config block.
   void apply_gripper_feedback(float follower_gripper_effort);
+
+  /// Leader role, teleop thread: take a config posted by post_feedback_config(), if any.
+  void sync_feedback_config();
 
   /// Follower role: wrist-roll external torque from the driver, or nullopt without a driver.
   std::optional<teleop::ContactEffort> read_contact_effort();
@@ -214,8 +267,9 @@ private:
     // Gripper force-feedback channel. Only the joint view carries it: the
     // reflected force is a gripper effort, which has no cartesian analogue.
     bool renders_gripper_feedback() const override {
-      return self->gripper_force_feedback_;
+      return self->gripper_feedback_.has_value();
     }
+    void sync_feedback_config() override { self->sync_feedback_config(); }
     std::optional<float> read_gripper_effort() override {
       return self->read_gripper_effort();
     }
@@ -269,12 +323,18 @@ private:
   /// current behaviour.
   bool actuated_{true};
 
-  /// Leader-only: whether to reflect the follower's grasp onto this gripper,
-  /// and the cubic curve that shapes it. See configuration::ArmConfig.
-  bool gripper_force_feedback_{false};
-  float gripper_feedback_leader_max_{27.0f};
-  float gripper_feedback_follower_max_{87.5f};
-  float gripper_feedback_offset_{8.0f};
+  /// Leader-only gripper force feedback, set when the config has a "gripper_feedback" block.
+  /// Read and written by the teleop thread only.
+  std::optional<teleop::GripperFeedbackRenderer> gripper_feedback_;
+
+  /// A config from post_feedback_config() waiting for the teleop thread, and its flag.
+  std::mutex pending_feedback_mutex_;
+  std::optional<LeaderFeedbackConfig> pending_feedback_;
+  std::atomic<bool> pending_feedback_set_{false};
+
+  /// Haptics readout, written by the teleop thread and taken by take_feedback_readout().
+  std::mutex readout_mutex_;
+  FeedbackReadout readout_;
 
   /// Leader-only contact haptics, set when the config has a "haptics" block, and the
   /// vibration last sent to the handle (0 to 1).

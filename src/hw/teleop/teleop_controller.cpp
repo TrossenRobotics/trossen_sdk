@@ -173,6 +173,7 @@ void TeleopController::control_loop() {
       const auto now = std::chrono::steady_clock::now();
       auto deadline = now + period;
 
+      leader_io_->sync_feedback_config();
       auto cmd = leader_io_->read();
       if (follower_io_) {
         follower_io_->write(cmd);

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One data collection session with the SDK recorder (started by start_session.sh inside tmux; needs
 # PARENT, D, ROOT, NUM, EP_S, RESET_S, TASK, RECORDER, ROBOT_CONFIG; PRACTICE=1 deletes the recording
-# afterwards).
+# afterwards; HAPTICS_LIVE and HAPTICS_MARKS turn on live haptics tuning).
 # trossen_rivet writes one MCAP per episode into ROOT: both eyes of the head ZED X Mini and of both
 # wrist ZED X Nanos, 1920x1200 at 30 fps, hardware H.265, arms, Glides, base, IMU, commands and logs.
 set -uo pipefail
@@ -40,7 +40,12 @@ JK=$!
 MW=$!
 
 echo "== Recording $D: $NUM episode(s) of up to ${EP_S}s, reset ${RESET_S}s -> $ROOT"
-"$RECORDER" --config "$ROBOT_CONFIG" \
+TUNING=()
+if [ -n "${HAPTICS_LIVE:-}" ]; then
+  TUNING=(--haptics-live "$HAPTICS_LIVE")
+  [ -n "${HAPTICS_MARKS:-}" ] && TUNING+=(--haptics-marks "$HAPTICS_MARKS")
+fi
+"$RECORDER" --config "$ROBOT_CONFIG" "${TUNING[@]}" \
   --set "backend.root=$(dirname "$ROOT")" --set "backend.dataset_id=$D" \
   --set "backend.task_description=$TASK" \
   --set "session.max_episodes=$NUM" --set "session.max_duration=$EP_S" --set "session.reset_duration=$RESET_S" \

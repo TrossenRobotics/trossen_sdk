@@ -19,10 +19,13 @@ camera_view:
   forward_port: 8092             # the recorder video_forward port on this robot
   streams: [camera_main, camera_left, camera_right]
 
-# Optional: the SAFETY page then offers a handle buzz when a follower wrist twists (OFF, ON), for
-# feeling a key that will not turn. ON adds a default "haptics" block to these Glide arms.
+# Optional: Glide haptics. The SAFETY page then offers handle haptics (OFF, ON): ON gives these Glide arms
+# the picked task's tuned profile (wrist buzz, and gripper push if tuned), or the default wrist buzz.
+# HOME then has TUNE HAPTICS. marks: the spare Glide button (0 top, 1 left, 2 bottom, 3 right) that
+# marks a moment while tuning; it must not be bound in the robot config.
 haptics:
   leaders: [glide_left, glide_right]
+  marks: {glide_left: 2, glide_right: 3}
 
 # People shown on the "Who is recording?" page, in this order.
 people:

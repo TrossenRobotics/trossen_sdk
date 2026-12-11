@@ -22,10 +22,12 @@
 #include <csignal>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -39,6 +41,7 @@
 #include "trossen_sdk/hw/active_hardware_registry.hpp"
 #include "trossen_sdk/hw/arm/trossen_arm_component.hpp"
 #include "trossen_sdk/hw/base/trossen_base_imu_producer.hpp"
+#include "trossen_sdk/hw/glide/glide_session.hpp"
 #include "trossen_sdk/hw/host/log_producer.hpp"
 #include "trossen_sdk/hw/hardware_registry.hpp"
 #include "trossen_sdk/hw/session_control/session_control_capable.hpp"
@@ -76,6 +79,173 @@ static void print_status(const std::string& text) {
   std::cout << "[status] " << stamp << " " << text << "\n";
 }
 
+/// Passive leaders with haptics or gripper feedback, by arm id.
+using LeaderMap =
+  std::unordered_map<std::string, std::shared_ptr<trossen::hw::arm::TrossenArmComponent>>;
+
+/**
+ * @brief Live haptics tuning for an operator screen: re-reads a settings file and prints what the
+ *        leaders' haptics see.
+ *
+ * One thread, started by start() and stopped by stop(), which must run before the hardware is
+ * shut down. Every 100 ms it prints, per leader, "[haptics] <arm> twist=<N*m> grip=<N>
+ * trig_vel=<rad/s> trig_n=<N> osc=<0|1> marks=<count>", the twist and grip being peaks over
+ * those 100 ms. When the settings file changes it posts it to the leaders and prints
+ * "[haptics] applied seq=<n>", or "[haptics] reload failed: <why>" and keeps the old values.
+ * The file is {"seq": n, "leaders": {"<arm>": {"haptics": {...}, "gripper_feedback": {...}}}}.
+ * A mark is a press of the claimed button on that leader's handle.
+ */
+class HapticsTuner {
+public:
+  /**
+   * @param leaders Leaders to read and post to.
+   * @param live_file Settings file to watch.
+   * @param marks Arm id to button bit, claimed for marks.
+   * @throws std::runtime_error if a mark button is already claimed by another component.
+   */
+  HapticsTuner(LeaderMap leaders, std::filesystem::path live_file,
+               std::unordered_map<std::string, int> marks)
+    : leaders_(std::move(leaders)), live_file_(std::move(live_file)), marks_(std::move(marks)) {
+    for (const auto& [arm, bit] : marks_) {
+      trossen::hw::glide::GlideSession::instance().claim_inputs(
+        arm, kComponentId, {trossen::hw::glide::glide_button(bit)});
+      mark_counts_[arm] = 0;
+      mark_held_[arm] = 0;
+    }
+  }
+
+  ~HapticsTuner() { stop(); }
+
+  void start() {
+    running_.store(true);
+    thread_ = std::thread([this]() { run(); });
+  }
+
+  /// Stop and join the thread and release the mark buttons. Safe to call twice.
+  void stop() {
+    running_.store(false);
+    if (thread_.joinable()) thread_.join();
+    trossen::hw::glide::GlideSession::instance().release_claims(kComponentId);
+  }
+
+private:
+  static constexpr const char* kComponentId = "haptics_tuning";
+  /// Button polls a press must last to count as a mark, at kPollPeriod: 40 ms.
+  static constexpr int kMarkPolls = 2;
+  static constexpr std::chrono::milliseconds kPollPeriod{20};
+  static constexpr int kPollsPerReport = 5;
+
+  void run() {
+    int polls = 0;
+    while (running_.load()) {
+      try {
+        poll_marks();
+        if (++polls % kPollsPerReport == 0) {
+          reload_if_changed();
+          report();
+        }
+      } catch (const std::exception& e) {
+        std::cout << std::string("[haptics] error: ") + e.what() + "\n";
+      }
+      std::this_thread::sleep_for(kPollPeriod);
+    }
+  }
+
+  void poll_marks() {
+    for (const auto& [arm, bit] : marks_) {
+      const auto in = trossen::hw::glide::GlideSession::instance().read_inputs(arm);
+      int& held = mark_held_[arm];
+      if (in && in->button(bit)) {
+        if (++held == kMarkPolls) ++mark_counts_[arm];
+      } else {
+        held = 0;
+      }
+    }
+  }
+
+  void reload_if_changed() {
+    std::error_code ec;
+    const auto stamp = std::filesystem::last_write_time(live_file_, ec);
+    if (ec || (loaded_once_ && stamp == last_stamp_)) return;
+    last_stamp_ = stamp;
+    loaded_once_ = true;
+    std::string seq = "?";
+    try {
+      std::ifstream in(live_file_);
+      const auto j = nlohmann::json::parse(in);
+      if (j.contains("seq")) seq = j.at("seq").dump();
+      std::vector<std::pair<std::shared_ptr<trossen::hw::arm::TrossenArmComponent>,
+                            trossen::hw::arm::LeaderFeedbackConfig>> posts;
+      for (const auto& [arm, block] : j.at("leaders").items()) {
+        const auto it = leaders_.find(arm);
+        if (it == leaders_.end()) {
+          throw std::invalid_argument("'" + arm + "' is not a leader with haptics; use one of "
+                                      "the arms named in the [haptics] config lines");
+        }
+        trossen::hw::arm::LeaderFeedbackConfig cfg;
+        for (const auto& [key, value] : block.items()) {
+          if (key == "haptics") {
+            cfg.haptics = value.get<trossen::hw::teleop::ContactHapticsConfig>();
+          } else if (key == "gripper_feedback") {
+            cfg.gripper_feedback = value.get<trossen::hw::teleop::GripperFeedbackConfig>();
+          } else {
+            throw std::invalid_argument("'" + arm + "': unknown block '" + key +
+                                        "'; valid blocks: haptics, gripper_feedback");
+          }
+        }
+        posts.emplace_back(it->second, cfg);
+      }
+      // Every leader's values are checked by its post; a failure part way leaves the earlier
+      // leaders on the new values, which the next good file replaces.
+      for (auto& [leader, cfg] : posts) leader->post_feedback_config(cfg);
+      std::cout << "[haptics] applied seq=" + seq + "\n";
+    } catch (const std::exception& e) {
+      std::cout << "[haptics] reload failed seq=" + seq + ": " + e.what() +
+                   "; fix the settings file, the previous values stay\n";
+    }
+  }
+
+  void report() {
+    for (const auto& [arm, leader] : leaders_) {
+      const auto r = leader->take_feedback_readout();
+      std::ostringstream line;
+      line.setf(std::ios::fixed);
+      line.precision(3);
+      line << "[haptics] " << arm << " twist=" << r.twist_peak_nm << " grip=" << r.grip_peak_n
+           << " trig_vel=" << r.trigger_velocity_rad_s << " trig_n=" << r.trigger_effort_n
+           << " osc=" << (r.oscillating ? 1 : 0) << " marks="
+           << (mark_counts_.count(arm) ? mark_counts_.at(arm) : 0) << "\n";
+      std::cout << line.str();
+    }
+  }
+
+  LeaderMap leaders_;
+  std::filesystem::path live_file_;
+  std::unordered_map<std::string, int> marks_;
+  std::unordered_map<std::string, int> mark_counts_;
+  std::unordered_map<std::string, int> mark_held_;
+  std::filesystem::file_time_type last_stamp_{};
+  bool loaded_once_{false};
+  std::atomic<bool> running_{false};
+  std::thread thread_;
+};
+
+/// Parse "arm:bit,arm:bit" into arm id to button bit.
+static std::unordered_map<std::string, int> parse_marks(const std::string& text) {
+  std::unordered_map<std::string, int> marks;
+  std::stringstream items(text);
+  std::string item;
+  while (std::getline(items, item, ',')) {
+    const auto colon = item.find(':');
+    if (colon == std::string::npos) {
+      throw std::invalid_argument("--haptics-marks: '" + item + "' is not ARM:BIT, e.g. "
+                                  "glide_left:2");
+    }
+    marks[item.substr(0, colon)] = std::stoi(item.substr(colon + 1));
+  }
+  return marks;
+}
+
 static void print_usage(const char* program) {
   std::cout <<
     "Usage: " << program << " [OPTIONS]\n"
@@ -85,6 +255,9 @@ static void print_usage(const char* program) {
     "                     [default: examples/trossen_rivet/config.json]\n"
     "  --set KEY=VALUE    Override a config value using dot notation (repeatable)\n"
     "  --dump-config      Print merged config as JSON and exit\n"
+    "  --haptics-live PATH  Watch PATH for new haptics values and print [haptics] readout\n"
+    "                     lines every 100 ms (operator app TUNE page)\n"
+    "  --haptics-marks ARM:BIT,...  With --haptics-live: Glide buttons counted as marks\n"
     "  --help             Show this help and exit\n"
     "\n"
     "SIGUSR1 ends a reset early, as the Glide 'start' button does.\n"
@@ -600,6 +773,39 @@ static int run_session(int argc, char** argv) {
   });
 
   // ──────────────────────────────────────────────────────────
+  // Haptics: the values each leader runs with, and live tuning
+  // ──────────────────────────────────────────────────────────
+
+  LeaderMap haptic_leaders;
+  for (const auto& [id, arm_cfg] : cfg.hardware.arms) {
+    if (!arm_cfg.haptics && !arm_cfg.gripper_feedback) continue;
+    haptic_leaders[id] = arm_components.at(id);
+    nlohmann::json blocks = nlohmann::json::object();
+    if (arm_cfg.haptics) blocks["haptics"] = *arm_cfg.haptics;
+    if (arm_cfg.gripper_feedback) blocks["gripper_feedback"] = *arm_cfg.gripper_feedback;
+    std::cout << "[haptics] config " + id + " " + blocks.dump() + "\n";
+  }
+  // Declared after `mgr`, so on an exception it is destroyed, and its thread joined, first.
+  std::unique_ptr<HapticsTuner> tuner;
+  if (cli.has_flag("haptics-live")) {
+    try {
+      tuner = std::make_unique<HapticsTuner>(
+        haptic_leaders, cli.get_string("haptics-live"),
+        parse_marks(cli.get_string("haptics-marks", "")));
+    } catch (const std::exception& e) {
+      std::cerr << "Error: haptics tuning: " << e.what() << "\n";
+      print_status("stopping");
+      mgr.shutdown();
+      trossen::hw::ActiveHardwareRegistry::clear();
+      print_status("exited");
+      trossen::utils::exit_after_timeout(kTeardownTimeout, 1);
+      return 1;
+    }
+    tuner->start();
+    std::cout << "[haptics] live tuning on: " + cli.get_string("haptics-live") + "\n";
+  }
+
+  // ──────────────────────────────────────────────────────────
   // Episode loop
   // ──────────────────────────────────────────────────────────
 
@@ -662,6 +868,8 @@ static int run_session(int argc, char** argv) {
       continue;
     }
   }
+  // The tuner reads the Glide buttons through the leaders' drivers, which shutdown() releases.
+  if (tuner) tuner->stop();
   print_status("stopping");
 
   // shutdown() calls stop_episode() (no-op if already stopped) then on_pre_shutdown

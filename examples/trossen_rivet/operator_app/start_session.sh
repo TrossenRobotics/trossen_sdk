@@ -6,6 +6,7 @@
 #   OPERATOR  name (optional)                PRACTICE=1      practice run: recorded, then deleted
 #   PARENT    collection folder (logs go to PARENT/logs)     PRACTICE_DIR  where practice runs record
 #   RECORDER  the trossen_rivet program      ROBOT_CONFIG    the robot config it runs with
+#   HAPTICS_LIVE, HAPTICS_MARKS  optional: live haptics tuning (trossen_rivet --haptics-live/--haptics-marks)
 # Dataset: <PREFIX>_[<operator>_]<date_time> (practice: practice_<...>).
 # Writes PARENT/logs/<dataset>_session.json with the operator's name and the task id.
 set -euo pipefail
@@ -39,5 +40,6 @@ python3 -c 'import json, sys; print(json.dumps({"operator": sys.argv[1], "task":
   "$OPERATOR_NAME" "${PREFIX#rivet_}" > "$PARENT/logs/${D}_session.json"
 here=$(dirname "$(readlink -f "$0")")
 tmux new -d -s sdk_session env PARENT="$PARENT" D="$D" ROOT="$ROOT" NUM="$NUM" EP_S="$EP_S" RESET_S="$RESET_S" \
-  TASK="$TASK" PRACTICE="$PRACTICE" RECORDER="$RECORDER" ROBOT_CONFIG="$ROBOT_CONFIG" bash "$here/session_run.sh"
+  TASK="$TASK" PRACTICE="$PRACTICE" RECORDER="$RECORDER" ROBOT_CONFIG="$ROBOT_CONFIG" \
+  HAPTICS_LIVE="${HAPTICS_LIVE:-}" HAPTICS_MARKS="${HAPTICS_MARKS:-}" bash "$here/session_run.sh"
 echo "Started $D ($NUM episode(s), ${EP_S}s, reset ${RESET_S}s) in tmux session 'sdk_session'."

@@ -7,7 +7,6 @@
                 "model": "glide_left",
                 "end_effector": "glide_left_trigger",
                 "actuated": false,
-                "gripper_force_feedback": false,
                 "gripper_input_max": 0.524,
                 "gripper_output_max": 0.044
             },
@@ -16,7 +15,6 @@
                 "model": "glide_right",
                 "end_effector": "glide_right_trigger",
                 "actuated": false,
-                "gripper_force_feedback": false,
                 "gripper_input_max": 0.524,
                 "gripper_output_max": 0.044
             },
