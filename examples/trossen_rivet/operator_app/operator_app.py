@@ -273,7 +273,7 @@ DRY_ROBOT = {
     "hardware": {
         "cameras": [{"id": "camera_main", "serial_number": "57315038", "fps": 30, "capture_right": True},
                     {"id": "camera_left", "serial_number": "90990657", "fps": 30, "capture_right": True},
-                    {"id": "camera_right", "serial_number": "92122275", "fps": 30, "capture_right": True}],
+                    {"id": "camera_right", "serial_number": "94329042", "fps": 30, "capture_right": True}],
         "arms": {"follower_left": {"ip_address": "192.168.1.5"}, "follower_right": {"ip_address": "192.168.1.4"},
                  "glide_left": {"ip_address": "192.168.1.3"}, "glide_right": {"ip_address": "192.168.1.2"}},
     },
